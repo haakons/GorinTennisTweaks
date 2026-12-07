@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gorin Tennis Tweaks (CourtReserve)
 // @namespace    https://app.courtreserve.com
-// @version      0.22
+// @version      0.23
 // @description  Gorin Sports events list: always open-only, your locations (set once, toggle any time) × Adult Point Play/Clinic, and pick the exact dates you want (each date shows that day's spots).
 // @author       haakon
 // @homepageURL  https://github.com/haakons/GorinTennisTweaks
@@ -28,12 +28,17 @@
     // label: full name (tooltip); btn: the Type button's section; short: shown on each row
     { id: 'pointplay', label: 'Adult Point Play', btn: 'Adult PP', short: 'Point Play', re: /adult\s+point\s*play/i },
     { id: 'clinic', label: 'Adult Clinic', btn: 'Adult Clinic', short: 'Clinic', re: /adult\s+(tennis\s+)?clinic/i },
-    // Junior: the "<LOCATION> JUNIOR TENNIS PROGRAM" categories, but only events whose name matches JUNIOR_NAME_RE (teen /
-    // competitive training, not the little-kids programs). __crtm.juniors() in the console lists every name and whether it passes.
-    { id: 'juniorpp', label: 'Junior (13+ / high performance / UTR / varsity / tournament)', btn: 'Junior', short: 'Junior',
-      re: /junior\s+(tennis\s+program|point\s*play)/i, nameRe: () => JUNIOR_NAME_RE },
+    // Junior: the "<LOCATION> JUNIOR TENNIS PROGRAM" categories, but only events juniorOk() keeps (13+ / all ages, not intro).
+    // __crtm.juniors() in the console lists every name and whether it passes.
+    { id: 'juniorpp', label: 'Junior: 13+ and all ages, no intro/beginner', btn: 'Junior', short: 'Junior',
+      re: /junior\s+(tennis\s+program|point\s*play)/i, keep: (name) => juniorOk(name) },
   ];
-  const JUNIOR_NAME_RE = /\b13\s*\+|high\s+performance|\butr\b|varsity|tournament/i;
+  // A junior event is shown if its name says 13+ or ALL AGES, and has no under-age marker (U12, 12U, U12/U14...) and
+  // isn't intro/beginner. So "13+ VARSITY (601/602)" and "HIGH PERFORMANCE ALL AGES POINT PLAY" show; "HIGH PERFORMANCE
+  // U12", "13+ INTRO STEP 1" and "FULL TIME STRATEGY & TACTICS" don't.
+  const JUNIOR_AGE_RE = /\b13\s*\+|\ball\s+ages\b/i;
+  const JUNIOR_SKIP_RE = /\bu\d{1,2}\b|\b\d{1,2}u\b|\bintro\b|\bbeginner\b/i;
+  const juniorOk = (name) => JUNIOR_AGE_RE.test(name) && !JUNIOR_SKIP_RE.test(name);
   // Your NTRP level range is set in the panel (defaults below). Events whose stated range overlaps it are "fit"; entirely above
   // = "too high"; entirely below (or "intro") = "too low"; both hidden unless you tick the chips.
   const LEVEL_STEPS = [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5];
@@ -208,7 +213,7 @@
     if (e.isFull || !e.loc || !e.type) return false;
     if (p.locations.length && !p.locations.includes(e.loc.id)) return false;
     if (p.types.length && !p.types.includes(e.type.id)) return false;
-    if (e.type.nameRe && !e.type.nameRe().test(String(e.eventName || ''))) return false;
+    if (e.type.keep && !e.type.keep(String(e.eventName || ''))) return false;
     if (p.times.length && e.dt && !p.times.includes(timeOf(e))) return false;
     return true;
   }
@@ -705,7 +710,7 @@
       if (!ids.length || !state.template) return console.log('No junior categories loaded yet; reload the events list.');
       const { items } = await query(ids, null);
       const seen = new Map();
-      items.forEach((e) => { const n = String(e.eventName || '').trim(); if (!seen.has(n)) seen.set(n, { name: n, category: e.categoryName, shown: JUNIOR_NAME_RE.test(n) }); });
+      items.forEach((e) => { const n = String(e.eventName || '').trim(); if (!seen.has(n)) seen.set(n, { name: n, category: e.categoryName, shown: juniorOk(n) }); });
       console.table([...seen.values()].sort((a, b) => b.shown - a.shown || a.name.localeCompare(b.name)));
     },
   };
