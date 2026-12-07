@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gorin Tennis Tweaks (CourtReserve)
 // @namespace    https://app.courtreserve.com
-// @version      0.20
+// @version      0.21
 // @description  Gorin Sports events list: always open-only, your locations (set once, toggle any time) × Adult Point Play/Clinic, and pick the exact dates you want (each date shows that day's spots).
 // @author       haakon
 // @homepageURL  https://github.com/haakons/GorinTennisTweaks
@@ -25,8 +25,10 @@
   // no blue, which marks "on" in the other buttons.
   const PALETTE = ['#6a4fc2', '#d9822b', '#8b5e3c', '#a0469b', '#4a6278', '#b8860b'];
   const TYPES = [
-    { id: 'pointplay', label: 'Adult Point Play', short: 'Point Play', re: /adult\s+point\s*play/i },
-    { id: 'clinic', label: 'Adult Clinic', short: 'Clinic', re: /adult\s+(tennis\s+)?clinic/i },
+    // label: full name (tooltip); btn: the Type button's section; short: shown on each row
+    { id: 'pointplay', label: 'Adult Point Play', btn: 'Adult PP', short: 'Point Play', re: /adult\s+point\s*play/i },
+    { id: 'clinic', label: 'Adult Clinic', btn: 'Adult Clinic', short: 'Clinic', re: /adult\s+(tennis\s+)?clinic/i },
+    { id: 'juniorpp', label: 'Junior Point Play', btn: 'Junior PP', short: 'Junior Point Play', re: /junior\s+point\s*play/i },
   ];
   // Your NTRP level range is set in the panel (defaults below). Events whose stated range overlaps it are "fit"; entirely above
   // = "too high"; entirely below (or "intro") = "too low"; both hidden unless you tick the chips.
@@ -54,8 +56,7 @@
   const DAYS_AHEAD = 14;
   const CACHE_MS = 90 * 1000;
   const DEFAULT_PREFS = {
-    myLocations: DEFAULT_LOCATIONS, // set once: the locations you care about, preferred first
-    locations: DEFAULT_LOCATIONS, // which of them are switched on right now
+    locations: DEFAULT_LOCATIONS, // which locations are switched on (the button lists every location the site has)
     types: ['pointplay', 'clinic'],
     dates: [], // 'YYYY-MM-DD'; empty = each event's next date
     levelLo: 2.5,
@@ -220,8 +221,8 @@
     return '';
   }
   const locOf = (e) => state.locs.find((l) => l.id === e.locId);
-  // Rebuild state.locs from your saved choice and what the site actually has. If none of your saved locations exist on this
-  // site (e.g. someone else using the script), every location the site has is used.
+  // Rebuild state.locs: every location the site has, in a stable order (DEFAULT_LOCATIONS first, then the site's order);
+  // each is a section of the Location button. If none of the saved "on" ones exist on this site, all are switched on.
   function updateLocs() {
     const seen = new Map();
     for (const c of state.categories) {
@@ -235,21 +236,11 @@
       }
     }
     state.avail = [...seen].map(([id, label]) => ({ id, label }));
-    let ids = state.prefs.myLocations.filter((id) => !seen.size || seen.has(id));
-    if (seen.size && !ids.length) ids = state.avail.map((a) => a.id);
+    const rank = (id) => { const i = DEFAULT_LOCATIONS.indexOf(id); return i < 0 ? DEFAULT_LOCATIONS.length : i; };
+    const ids = seen.size ? state.avail.map((a) => a.id).sort((a, b) => rank(a) - rank(b)) : DEFAULT_LOCATIONS.slice();
     state.locs = ids.map((id, i) => ({ id, label: seen.get(id) || titleCase(id), color: PALETTE[i % PALETTE.length], idx: i }));
     const on = state.prefs.locations.filter((id) => ids.includes(id));
     state.prefs.locations = on.length || !state.prefs.locations.length ? on : ids.slice(); // saved ones are all gone: switch all on
-  }
-  function toggleMine(id) {
-    const cur = state.locs.map((l) => l.id);
-    const i = cur.indexOf(id);
-    if (i >= 0) cur.splice(i, 1); else { cur.push(id); if (!state.prefs.locations.includes(id)) state.prefs.locations.push(id); }
-    state.prefs.myLocations = cur;
-    savePrefs();
-    updateLocs();
-    render();
-    refresh();
   }
 
   function categoryIds(p) {
@@ -381,7 +372,7 @@
         if (saved.showLow) pr.levels.push('low');
         if (saved.showHigh) pr.levels.push('high');
       }
-      delete pr.evening; delete pr.dealsOnly; delete pr.showExpensive; delete pr.showLow; delete pr.showHigh;
+      delete pr.evening; delete pr.dealsOnly; delete pr.showExpensive; delete pr.showLow; delete pr.showHigh; delete pr.myLocations;
       return pr;
     } catch (e) {
       return Object.assign({}, DEFAULT_PREFS);
@@ -454,14 +445,12 @@
   #crtm .seg .c:first-child{border-radius:999px 0 0 999px}
   #crtm .seg .c:last-child{border-radius:0 999px 999px 0}
   #crtm .gear{cursor:pointer;margin-left:6px;font-size:12px;color:#3c76bd;text-transform:none;letter-spacing:0}
-  #crtm .le{margin:2px 0 6px;padding:6px 8px;border:1px dashed #b9c4d2;border-radius:8px;background:#fafbfd;color:#556;font-size:12px}
   #crtm .ov{position:fixed;inset:0;z-index:10;background:rgba(20,30,45,.35);display:flex;align-items:center;justify-content:center}
   #crtm .dlg{width:min(380px,calc(100vw - 32px));max-height:calc(100vh - 32px);overflow:auto;background:#fff;border-radius:12px;box-shadow:0 12px 40px rgba(0,0,0,.3);padding:0 16px 14px}
   #crtm .dlg small{display:block;color:#667;margin:12px 0 4px;text-transform:uppercase;letter-spacing:.04em;font-size:10px}
   #crtm .dh{display:flex;align-items:center;justify-content:space-between;margin:0 -16px;padding:10px 16px;border-bottom:1px solid #e1e6ee}
   #crtm .dh b{font-size:14px}
   #crtm .dh .x{cursor:pointer;color:#667;font-size:14px;padding:0 4px}
-  #crtm .hint{color:#778;font-size:11px;margin:-2px 0 5px}
   #crtm .df{margin-top:14px;text-align:right}
   #crtm .df .c{margin:0;padding:4px 16px}
   #crtm .r{border-left:5px solid transparent}
@@ -517,7 +506,7 @@
       if (t) {
         const k = t.getAttribute('data-k');
         const v = t.getAttribute('data-v');
-        if (k === 'settings') { state.settingsOpen = !state.settingsOpen; render(); } else if (k === 'mine') toggleMine(v);
+        if (k === 'settings') { state.settingsOpen = !state.settingsOpen; render(); }
         else if (k === 'full') { state.prefs.full = !state.prefs.full; savePrefs(); render(); } else if (k === 'flag') { state.prefs[v] = !state.prefs[v]; if (v === 'twoCol') state.prefs.twoColChosen = true; savePrefs(); render(); } else if (k === 'clear') { state.prefs.dates = []; savePrefs(); render(); refresh(); } else toggle(k, v);
       } else if (ev.target.closest('.h') && !state.prefs.full) {
         state.prefs.collapsed = !state.prefs.collapsed;
@@ -550,19 +539,13 @@
   // with each other, and three-section ones (Level, Time of day, Cost) with each other.
   const seg = (key, opts, selected) => `<span class="seg">${chips(key, opts, selected)}</span>`;
   // Two rows of 7 (the next 14 days from today); click a cell to toggle that date.
-  function locEditor() {
-    if (!state.avail.length) return '<div class="le">Waiting for the site’s list…</div>';
-    const mine = state.locs.map((l) => l.id);
-    return state.avail.map((a) => `<span class="c${mine.includes(a.id) ? ' on' : ''}" data-k="mine" data-v="${esc(a.id)}">${esc(a.label)}</span>`).join('');
-  }
-  // Settings you set once: which locations you care about, your level range, layout.
+  // Settings you set once: your level range, layout.
   function settingsDialog() {
     if (!state.settingsOpen) return '';
     const pr = state.prefs;
     const lvlSel = (which, val) => `<select data-lvl="${which}">${LEVEL_STEPS.map((x) => `<option value="${x}"${x === val ? ' selected' : ''}>${x.toFixed(1)}</option>`).join('')}</select>`;
     return `<div class="ov"><div class="dlg" role="dialog" aria-label="Settings">
       <div class="dh"><b>Settings</b><span class="x" data-k="settings" data-v="x" title="Close (Esc)">✕</span></div>
-      <small>Locations you care about</small><div class="hint">The first one you pick is preferred (closest). Switch them on and off in the panel.</div>${locEditor()}
       <small>My level</small>${lvlSel('lo', pr.levelLo)} to ${lvlSel('hi', pr.levelHi)}
       <small>Layout</small><span class="c${pr.twoCol ? ' on' : ''}" data-k="flag" data-v="twoCol">Two columns</span>
       <div class="df"><span class="c on" data-k="settings" data-v="x">Done</span></div></div></div>`;
@@ -627,11 +610,11 @@
     p.className = (pr.full ? 'full' : '') + (pr.twoCol && !pr.full ? ' two' : '');
     document.documentElement.style.overflow = pr.full ? 'hidden' : '';
     const head = `<div class="h"><b>Tennis filter</b><span>${state.busy ? 'loading…' : n + ' at your level'}
-      <span class="fb" data-k="settings" data-v="x" title="Locations, level range, layout">⚙ Settings</span><span class="fb" data-k="full" data-v="x">${pr.full ? '✕ Back to site (Esc)' : '⛶ Full page'}</span>${pr.full ? '' : pr.collapsed ? ' ▾' : ' ▴'}</span></div>`;
+      <span class="fb" data-k="settings" data-v="x" title="Level range, layout">⚙ Settings</span><span class="fb" data-k="full" data-v="x">${pr.full ? '✕ Back to site (Esc)' : '⛶ Full page'}</span>${pr.full ? '' : pr.collapsed ? ' ▾' : ' ▴'}</span></div>`;
     if (pr.collapsed && !pr.full) { p.innerHTML = head + settingsDialog(); return; }
 
     let body = `<div class="ctl"><div class="g"><small>Location</small>${seg('locations', state.locs, pr.locations)}
-      <small>Type</small>${seg('types', TYPES, pr.types)}
+      <small>Type</small>${seg('types', TYPES.map((t) => ({ id: t.id, label: t.btn, title: t.label })), pr.types)}
       <small>Level <span class="gear" data-k="settings" data-v="x" title="Change your level range in Settings">⚙ change</span></small>${seg('levels', levelOpts(pr.levelLo, pr.levelHi), pr.levels)}
       <small>Time of day</small>${seg('times', TIMES, pr.times)}
       <small>Cost</small>${seg('costs', COSTS, pr.costs)}

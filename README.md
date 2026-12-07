@@ -8,13 +8,13 @@ This is a [Tampermonkey](https://www.tampermonkey.net/) userscript for the Gorin
 
 1. Install Tampermonkey (or another userscript manager).
 2. Open the [raw script](https://raw.githubusercontent.com/haakons/GorinTennisTweaks/main/gorin-tennis-tweaks.user.js); Tampermonkey offers to install it. It updates itself from this repo.
-3. Open the events list while logged in. A **Tennis filter** panel appears at the top right; **⛶ Full page** makes it take over the page (Esc returns). **⚙ Settings** in the panel header holds the things you set once: your locations, your level range and the two-column layout.
+3. Open the events list while logged in. A **Tennis filter** panel appears at the top right; **⛶ Full page** makes it take over the page (Esc returns). **⚙ Settings** in the panel header holds the things you set once: your level range and the two-column layout.
 
 ## What it does
 
 - **Open events only, always.** Full or ineligible events never show.
-- **Your locations, set once.** Locations come from the site's category names (e.g. `BELLEVUE ADULT TENNIS CLINIC` → Bellevue). In ⚙ Settings, pick the ones you care about (the first is preferred; each gets a color), then toggle them on and off with the Location button (one section per location). Defaults to Bellevue and Redmond.
-- **Type button:** Adult Point Play | Adult Clinic.
+- **Location button.** Locations come from the site's category names (e.g. `BELLEVUE ADULT TENNIS CLINIC` → Bellevue). Every location the site has is a section of the button, each with its own color; toggle them on and off. Bellevue and Redmond are on by default.
+- **Type button:** Adult PP | Adult Clinic | Junior PP (Adult Point Play, Adult Clinic, Junior Point Play). Junior is off by default.
 - **Pick the exact dates** from a two-row grid of the next 14 days. Each date is asked of the site separately, so spots left are *that day's* (the site's list only shows each event's next date). With no date picked you get each event's next date.
 - **Level aware.** Set your range in ⚙ Settings (default 2.5–4.0) and the level read from the event name is shown once as a tag. The Level button is labeled with your range, e.g. `< 3.0 | 3.0–4.0 | > 4.0` (below, overlapping, above), and picks which to show; your range is on by default. Too-high and too-low events shown alongside Just right are listed after it, dimmed.
 - **Length and price at a glance.** 1 hr vs 1.5 hr (★ for 1.5), drop-in price only. 👍 DEAL (green) when a 1.5 hr+ session is $40 or less; 💸 PRICY (red) when a 1 hr session is $50 or more.
