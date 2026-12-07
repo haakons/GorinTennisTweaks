@@ -1,0 +1,623 @@
+// ==UserScript==
+// @name         Gorin Tennis Tweaks (CourtReserve)
+// @namespace    https://app.courtreserve.com
+// @version      0.16
+// @description  Gorin Sports events list: always open-only, your locations (set once, toggle any time) × Adult Point Play/Clinic, and pick the exact dates you want (each date shows that day's spots).
+// @author       haakon
+// @homepageURL  https://github.com/haakons/GorinTennisTweaks
+// @downloadURL  https://raw.githubusercontent.com/haakons/GorinTennisTweaks/main/gorin-tennis-tweaks.user.js
+// @updateURL    https://raw.githubusercontent.com/haakons/GorinTennisTweaks/main/gorin-tennis-tweaks.user.js
+// @match        https://app.courtreserve.com/*
+// @match        https://mobileapp.courtreserve.com/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // ---------- Config (edit here) ----------
+  const ORG = '7306';
+  // Locations are read from the site's category names ("BELLEVUE ADULT TENNIS CLINIC" -> Bellevue): the text before the type.
+  // Which ones you care about is set once in the panel (gear next to "Location"); the first is the preferred/closest one.
+  const DEFAULT_LOCATIONS = ['bellevue', 'redmond'];
+  const PALETTE = ['#0e8a6b', '#d9822b', '#6a4fc2', '#c2417a', '#2a7fba', '#8a8f1c'];
+  const TYPES = [
+    { id: 'pointplay', label: 'Adult Point Play', short: 'Point Play', re: /adult\s+point\s*play/i },
+    { id: 'clinic', label: 'Adult Clinic', short: 'Clinic', re: /adult\s+(tennis\s+)?clinic/i },
+  ];
+  // Your NTRP level range is set in the panel (defaults below). Events whose stated range overlaps it are "fit"; entirely above
+  // = "too high"; entirely below (or "intro") = "too low"; both hidden unless you tick the chips.
+  const LEVEL_STEPS = [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5];
+  const PRICEY_1HR_MIN = 50; // a 1 hr (or shorter) session at or above this drop-in price is expensive; 1.5 hr is not flagged
+  const GOOD_DEAL_MAX = 40; // per-session price at or under this for 1.5 hr or longer is marked a deal
+  const EVENING_FROM = 17; // hour (24h): the Evening chip hides anything starting before this
+  const DAYS_AHEAD = 14;
+  const CACHE_MS = 90 * 1000;
+  const DEFAULT_PREFS = {
+    myLocations: DEFAULT_LOCATIONS, // set once: the locations you care about, preferred first
+    locations: DEFAULT_LOCATIONS, // which of them are switched on right now
+    types: ['pointplay', 'clinic'],
+    dates: [], // 'YYYY-MM-DD'; empty = each event's next date
+    levelLo: 2.5,
+    levelHi: 4.0,
+    full: false, // take over the whole page
+    showExpensive: false, // expensive rows are hidden unless ticked
+    dealsOnly: false,
+    twoCol: true, // Bellevue left, Redmond right; on until you change it (twoColChosen)
+    twoColChosen: false,
+    showLow: false,
+    showHigh: false,
+    evening: false,
+    collapsed: false,
+  };
+  const PREFS_KEY = 'crtm:prefs:v2';
+  const EP = '/Online/EventsApi/ApiLoadEvents/';
+
+  // ---------- Always "open only" ----------
+  // 1) Pre-seed the site's own saved filter so its "hide full/ineligible" toggle shows ON.
+  try {
+    const k = 'Online_EventList_React_' + ORG;
+    const cur = JSON.parse(localStorage.getItem(k) || 'null');
+    if (!cur || !cur.filters || cur.filters.hideFullAndIneligible !== true) {
+      localStorage.setItem(
+        k,
+        JSON.stringify({ savedAt: Date.now(), filters: { ...((cur && cur.filters) || {}), hideFullAndIneligible: true } })
+      );
+    }
+  } catch (e) { /* ignore */ }
+
+  // ---------- State ----------
+  const state = {
+    prefs: loadPrefs(),
+    template: null, // the page's own ApiLoadEvents request (url, headers, body) — reused for our queries
+    categories: [], // [{Id, Name}] from the page's own response
+    groups: [], // [{key, label, items}] shown in the panel
+    status: 'Waiting for the page to load its event list…',
+    busy: false,
+    locs: [], // [{id,label,color,idx}] your configured locations
+    avail: [], // [{id,label}] every location the site has categories for
+    editLocs: false,
+  };
+  const cache = new Map(); // key -> {t, items, members}
+  // updateLocs() runs at startup, once the site's categories are known, and whenever your locations change
+  let seq = 0;
+
+  // 2) Force it on the page's own request too, and learn the request/response shape from it.
+  const origFetch = window.fetch;
+  window.fetch = function (input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    if (!url.includes(EP)) return origFetch.apply(this, arguments);
+    let body = null;
+    try {
+      if (init && typeof init.body === 'string') {
+        body = JSON.parse(init.body);
+        body.HideIneligibleAndFullEvents = true;
+        init = Object.assign({}, init, { body: JSON.stringify(body) });
+      }
+    } catch (e) { /* leave body alone */ }
+    if (body && init && init.headers) {
+      state.template = { url, headers: toPlain(init.headers), body };
+    }
+    return origFetch.call(this, input, init).then((res) => {
+      res.clone().json().then(learn).catch(() => {});
+      return res;
+    });
+  };
+
+  function toPlain(h) {
+    const o = {};
+    if (typeof h.forEach === 'function' && !Array.isArray(h)) h.forEach((v, k) => { o[k] = v; });
+    else if (Array.isArray(h)) h.forEach(([k, v]) => { o[k] = v; });
+    else Object.assign(o, h);
+    return o;
+  }
+
+  function learn(json) {
+    const d = (json && (json.data || json.Data)) || {};
+    const cats = d.allCategories || d.AllCategories;
+    if (Array.isArray(cats) && cats.length) {
+      state.categories = cats.map((c) => ({ id: c.id != null ? c.id : c.Id, name: c.name != null ? c.name : c.Name }));
+    }
+    updateLocs();
+    render();
+    if (state.template && state.categories.length) refresh();
+  }
+
+  // ---------- Data ----------
+  const lowerFirst = (s) => s.charAt(0).toLowerCase() + s.slice(1);
+  const norm = (o) => {
+    const r = {};
+    for (const k of Object.keys(o || {})) r[lowerFirst(k)] = o[k];
+    return r;
+  };
+
+  function parseDt(v) {
+    if (typeof v !== 'string' || !v) return null;
+    const d = new Date(v.replace(' ', 'T'));
+    return isNaN(d) ? null : d;
+  }
+
+  function enrich(e, members) {
+    e.dt = parseDt(e.next_EventStartDateTimeStringDisplay) || parseDt(e.next_EventStartDateTime);
+    e.dtEnd = parseDt(e.next_EventEndDateTimeStringDisplay) || parseDt(e.next_EventEndDateTime);
+    e.ts = e.dt ? e.dt.getTime() : 0;
+    const cat = e.categoryName || '';
+    e.locId = catLoc(cat);
+    e.type = TYPES.find((t) => t.re.test(cat));
+    // Level from the event name: "3.0 - 3.5", "LVL 3.5 - 4.0", "1.5", "INTRO STEP 1" ...
+    const nm = String(e.eventName || '');
+    const range = nm.match(/(?<![\d.])([1-5]\.[05])\s*(?:-|–|to)\s*([1-5]\.[05])(?!\d)/i);
+    const single = nm.match(/(?<![\d.])([1-5]\.[05])(?!\d)/);
+    // The level is shown once, as a tag; the matching text (and a "LVL"/"Level" before it) is dropped from the shown name.
+    let found = null;
+    if (/\bintro\b/i.test(nm)) e.level = { lo: 1, hi: 1.5, text: '' }; // "INTRO" stays in the name
+    else if (range) { e.level = { lo: +range[1], hi: +range[2], text: `${range[1]}–${range[2]}` }; found = range[0]; }
+    else if (single) { e.level = { lo: +single[1], hi: +single[1], text: single[1] }; found = single[0]; }
+    else e.level = null; // e.g. "ALL LEVELS" stays in the name
+    e.nameShown = found
+      ? nm.replace(new RegExp('(?:\\b(?:lvl|level)\\.?\\s*)?' + found.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'), '')
+          .replace(/\s+/g, ' ').replace(/[-–\s]+$/, '').trim()
+      : nm.replace(/\s+/g, ' ').trim();
+    // Length and price
+    e.mins = e.dt && e.dtEnd ? Math.round((e.dtEnd - e.dt) / 60000) : 0;
+    const n = Math.max(1, e.totalUpcomingDatesCount || 1);
+    const drop = e.allowDropIns && e.occurrencePrice > 0 ? e.occurrencePrice : 0;
+    const full = e.allowFullEventPrice && e.entireEventPrice > 0 ? e.entireEventPrice : 0;
+    const per = drop; // only drop-in prices count for the $/hr and deal flags
+    e.perHr = per && e.mins ? per / (e.mins / 60) : 0;
+    e.pricey = per >= PRICEY_1HR_MIN && e.mins > 0 && e.mins <= 60;
+    e.deal = per > 0 && per <= GOOD_DEAL_MAX && e.mins >= 90;
+    e.drop = drop;
+    e.full = full;
+    e.n = n;
+    const mine = new Set((members || []).map(Number));
+    e.mine = (e.registeredReservationMemberIds || []).some((id) => mine.has(Number(id)));
+    return e;
+  }
+
+  // Locations/types that pass: an empty group means "any of ours".
+  function matches(e, p) {
+    e.loc = locOf(e);
+    if (e.isFull || !e.loc || !e.type) return false;
+    if (p.locations.length && !p.locations.includes(e.loc.id)) return false;
+    if (p.types.length && !p.types.includes(e.type.id)) return false;
+    if (p.evening && e.dt && e.dt.getHours() < EVENING_FROM) return false;
+    return true;
+  }
+
+  // "BELLEVUE ADULT TENNIS CLINIC" -> 'bellevue' (the text before the type); '' if the category isn't one of our types.
+  const slug = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, '');
+  const titleCase = (t) => t.toLowerCase().replace(/\b[a-z]/g, (c) => c.toUpperCase());
+  function catLoc(name) {
+    for (const t of TYPES) {
+      const m = String(name || '').match(t.re);
+      if (m) return slug(name.slice(0, m.index));
+    }
+    return '';
+  }
+  const locOf = (e) => state.locs.find((l) => l.id === e.locId);
+  // Rebuild state.locs from your saved choice and what the site actually has. If none of your saved locations exist on this
+  // site (e.g. someone else using the script), every location the site has is used.
+  function updateLocs() {
+    const seen = new Map();
+    for (const c of state.categories) {
+      for (const t of TYPES) {
+        const m = String(c.name || '').match(t.re);
+        if (m) {
+          const raw = c.name.slice(0, m.index).trim();
+          if (raw && !seen.has(slug(raw))) seen.set(slug(raw), titleCase(raw));
+          break;
+        }
+      }
+    }
+    state.avail = [...seen].map(([id, label]) => ({ id, label }));
+    let ids = state.prefs.myLocations.filter((id) => !seen.size || seen.has(id));
+    if (seen.size && !ids.length) ids = state.avail.map((a) => a.id);
+    state.locs = ids.map((id, i) => ({ id, label: seen.get(id) || titleCase(id), color: PALETTE[i % PALETTE.length], idx: i }));
+    const on = state.prefs.locations.filter((id) => ids.includes(id));
+    state.prefs.locations = on.length || !state.prefs.locations.length ? on : ids.slice(); // saved ones are all gone: switch all on
+  }
+  function toggleMine(id) {
+    const cur = state.locs.map((l) => l.id);
+    const i = cur.indexOf(id);
+    if (i >= 0) cur.splice(i, 1); else { cur.push(id); if (!state.prefs.locations.includes(id)) state.prefs.locations.push(id); }
+    state.prefs.myLocations = cur;
+    savePrefs();
+    updateLocs();
+    render();
+    refresh();
+  }
+
+  function categoryIds(p) {
+    return state.categories
+      .filter((c) => {
+        const l = state.locs.find((x) => x.id === catLoc(c.name));
+        const t = TYPES.find((x) => x.re.test(c.name));
+        if (!l || !t) return false;
+        if (p.locations.length && !p.locations.includes(l.id)) return false;
+        if (p.types.length && !p.types.includes(t.id)) return false;
+        return true;
+      })
+      .map((c) => c.id);
+  }
+
+  const pad = (n) => String(n).padStart(2, '0');
+  const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+  function upcomingDates() {
+    const out = [];
+    const t = new Date();
+    for (let i = 0; i < DAYS_AHEAD; i++) {
+      const d = new Date(t.getFullYear(), t.getMonth(), t.getDate() + i);
+      out.push({ key: ymd(d), d, today: i === 0 });
+    }
+    return out;
+  }
+
+  async function query(ids, date) {
+    const ck = `${ids.join(',')}|${date || ''}`;
+    const hit = cache.get(ck);
+    if (hit && Date.now() - hit.t < CACHE_MS) return hit;
+    const tpl = state.template;
+    const body = Object.assign({}, tpl.body, {
+      HideIneligibleAndFullEvents: true,
+      EventTypeIdsString: ids.join(','),
+      EventTagIdsString: '',
+      SessionIdsString: '',
+      InstructorIdsString: '',
+      FilterText: '',
+      TimeOfDayString: '',
+      DayOfWeeksString: '',
+      MinPrice: null,
+      MaxPrice: null,
+      ApplyFilterDefaults: false,
+      DatesString: date ? '5' : '',
+      CustomDate_StartString: date ? `${date}T00:00:00` : null,
+      CustomDate_EndString: date ? `${date}T23:59:59` : null,
+    });
+    const res = await origFetch(tpl.url, {
+      method: 'POST',
+      headers: tpl.headers,
+      credentials: 'include',
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const json = await res.json();
+    if (json.isValid === false || json.IsValid === false) throw new Error('the site rejected the request — reload the page');
+    const d = json.data || json.Data || {};
+    const list = d.list || d.List || [];
+    const members = d.memberIds || d.MemberIds || [];
+    const out = { t: Date.now(), items: list.map(norm).map((e) => enrich(e, members)) };
+    cache.set(ck, out);
+    return out;
+  }
+
+  let timer = null;
+  function refresh() {
+    clearTimeout(timer);
+    timer = setTimeout(doRefresh, 120);
+  }
+
+  async function doRefresh() {
+    if (!state.template || !state.categories.length) { render(); return; }
+    const my = ++seq;
+    const p = state.prefs;
+    const ids = categoryIds(p);
+    if (!ids.length) { state.groups = []; state.status = 'No matching categories.'; state.busy = false; render(); return; }
+    const today = ymd(new Date());
+    const dates = p.dates.filter((d) => d >= today).sort();
+    state.busy = true;
+    state.status = '';
+    render();
+    try {
+      const reqs = dates.length ? dates : [null];
+      const results = await Promise.all(reqs.map((d) => query(ids, d)));
+      if (my !== seq) return; // a newer refresh superseded this one
+      const groups = [];
+      reqs.forEach((d, i) => {
+        const items = results[i].items.filter((e) => matches(e, p) && (!d || (e.dt && ymd(e.dt) === d)));
+        const all = items.sort((a, b) => a.ts - b.ts);
+        if (d) groups.push({ key: d, label: dayLabel(parseDt(d + 'T12:00:00')), items: all, forced: true });
+        else {
+          const byDay = new Map();
+          all.forEach((e) => {
+            const k = e.dt ? ymd(e.dt) : '?';
+            if (!byDay.has(k)) byDay.set(k, []);
+            byDay.get(k).push(e);
+          });
+          byDay.forEach((items2, k) => groups.push({ key: k, label: items2[0].dt ? dayLabel(items2[0].dt) : 'Date unknown', items: items2 }));
+        }
+      });
+      state.groups = groups;
+      state.status = '';
+    } catch (err) {
+      if (my !== seq) return;
+      state.groups = [];
+      state.status = 'Could not load: ' + (err && err.message ? err.message : err);
+    }
+    state.busy = false;
+    render();
+  }
+
+  // ---------- Prefs ----------
+  function loadPrefs() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
+      const pr = Object.assign({}, DEFAULT_PREFS, saved);
+      for (const k of Object.keys(pr)) if (Array.isArray(pr[k])) pr[k] = pr[k].slice(); // don't share the defaults' arrays
+      if (!saved.twoColChosen) pr.twoCol = true; // only a deliberate toggle overrides the default
+      return pr;
+    } catch (e) {
+      return Object.assign({}, DEFAULT_PREFS);
+    }
+  }
+  function savePrefs() {
+    try { localStorage.setItem(PREFS_KEY, JSON.stringify(state.prefs)); } catch (e) { /* ignore */ }
+  }
+  function toggle(key, val) {
+    const a = state.prefs[key];
+    const i = a.indexOf(val);
+    if (i >= 0) a.splice(i, 1); else a.push(val);
+    savePrefs();
+    render();
+    refresh();
+  }
+
+  // ---------- UI ----------
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  let panel = null;
+
+  const CSS = `
+  #crtm{position:fixed;top:72px;right:12px;width:min(380px,calc(100vw - 24px));max-height:calc(100vh - 90px);overflow:auto;z-index:99999;
+    background:#fff;color:#1f1f1f;border:1px solid #cfd6df;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.18);
+    font:13px/1.35 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  #crtm *{box-sizing:border-box}
+  #crtm select{font:inherit;padding:2px 4px;border:1px solid #b9c4d2;border-radius:6px;background:#fff}
+  #crtm.two{width:min(860px,calc(100vw - 24px))}
+  #crtm .cols{display:grid;grid-template-columns:1fr 1fr}
+  #crtm .col{min-width:0}
+  #crtm .col+.col{border-left:1px solid #e1e6ee}
+  #crtm .colh{margin:0;padding:3px 12px;font-weight:700;border-bottom:2px solid;font-size:12px;text-transform:uppercase;letter-spacing:.05em}
+  @media (max-width:760px){#crtm .cols{grid-template-columns:1fr}#crtm .col+.col{border-left:0}}
+  #crtm .dg{display:grid;grid-template-columns:repeat(7,minmax(0,38px));gap:3px;margin-bottom:6px}
+  #crtm .dc{display:flex;flex-direction:column;align-items:center;padding:2px 0;border:1px solid #b9c4d2;border-radius:7px;background:#f5f7fa;cursor:pointer;user-select:none;line-height:1.15;min-width:0}
+  #crtm .dc i{font-style:normal;font-size:10px;color:#667}
+  #crtm .dc b{font-size:13px;white-space:nowrap}
+  #crtm .dc.we:not(.on){background:#fff6e5}
+  #crtm .dc.on{background:#3c76bd;border-color:#3c76bd;color:#fff}
+  #crtm .dc.on i{color:#dce8f7}
+  #crtm .dc.today{border:2px solid #e8a100;background:#fff3cd;box-shadow:0 0 0 1px #e8a100}
+  #crtm .dc.today i{color:#8a5a00;font-weight:700}
+  #crtm .dc.today b{color:#6b4300}
+  #crtm .dc.today.on{background:#3c76bd;border-color:#e8a100;box-shadow:0 0 0 1px #e8a100}
+  #crtm .dc.today.on i,#crtm .dc.today.on b{color:#fff}
+  #crtm .fb{margin-left:10px;padding:1px 8px;border:1px solid rgba(255,255,255,.7);border-radius:999px;font-size:12px}
+  #crtm.full{inset:0;top:0;right:0;width:auto;max-height:none;border:0;border-radius:0;z-index:2147483000;display:flex;flex-direction:column;overflow:hidden}
+  #crtm.full .h{border-radius:0;cursor:default}
+  #crtm.full .bd{display:flex;flex:1;min-height:0}
+  #crtm.full .ctl{width:310px;flex:none;overflow:auto;border-right:1px solid #e1e6ee;padding-bottom:12px}
+  #crtm.full .res{flex:1;overflow:auto}
+  #crtm.full .d{top:0}
+  #crtm.full .r{max-width:980px}
+  @media (max-width:760px){#crtm.full .bd{flex-direction:column}#crtm.full .ctl{width:auto;max-height:42vh;border-right:0;border-bottom:1px solid #e1e6ee}}
+  #crtm .h{display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:#3c76bd;color:#fff;
+    border-radius:10px 10px 0 0;position:sticky;top:0;cursor:pointer;z-index:2}
+  #crtm .h b{font-size:14px}
+  #crtm .g{padding:6px 12px 0}
+  #crtm .g small{display:block;color:#667;margin:4px 0 2px;text-transform:uppercase;letter-spacing:.04em;font-size:10px}
+  #crtm .c{display:inline-block;margin:0 4px 4px 0;padding:3px 9px;border:1px solid #b9c4d2;border-radius:999px;background:#f5f7fa;cursor:pointer;user-select:none}
+  #crtm .c.on{background:#3c76bd;border-color:#3c76bd;color:#fff}
+  #crtm .gear{cursor:pointer;margin-left:6px;font-size:12px;color:#3c76bd;text-transform:none;letter-spacing:0}
+  #crtm .le{margin:2px 0 6px;padding:6px 8px;border:1px dashed #b9c4d2;border-radius:8px;background:#fafbfd;color:#556;font-size:12px}
+  #crtm .r{border-left:5px solid transparent}
+  #crtm .r.loc{border-left-color:var(--lc);background:color-mix(in srgb,var(--lc) 7%,#fff)}
+  #crtm .r.dim{opacity:.62}
+  #crtm .sub{margin:6px 12px 0;color:#778;font-size:11px;text-transform:uppercase;letter-spacing:.04em}
+  #crtm .pill{display:inline-block;padding:0 6px;border-radius:4px;color:#fff;font-size:11px;font-weight:600}
+  #crtm .tag{display:inline-block;padding:0 5px;border-radius:4px;font-size:11px;font-weight:600;margin-left:2px}
+  #crtm .tag.d90{background:#dff3e4;color:#14692b}
+  #crtm .tag.d60{background:#eceff3;color:#556}
+  #crtm .tag.hi{background:#fde8e8;color:#a32020}
+  #crtm .tag.lo{background:#eceff3;color:#667}
+  #crtm .badge{display:inline-block;padding:1px 8px;border-radius:5px;font-size:12px;font-weight:700;color:#fff;margin-right:6px}
+  #crtm .badge.deal{background:#1a9a3c}
+  #crtm .badge.cost{background:#d62f2f}
+  #crtm .r.deal{background:#e3f7e8;box-shadow:inset 0 0 0 2px #1a9a3c}
+  #crtm .r.pricey{background:#fdeaea;box-shadow:inset 0 0 0 2px #d62f2f}
+  #crtm .c.dt{padding:3px 7px;text-align:center;min-width:46px}
+  #crtm .c.we:not(.on){background:#fff6e5}
+  #crtm .d{margin:8px 0 0;padding:4px 12px;background:#eef2f7;font-weight:600;position:sticky;top:34px;z-index:1}
+  #crtm .r{display:block;padding:6px 12px;border-bottom:1px solid #eef0f3;color:inherit;text-decoration:none}
+  #crtm a.r:hover{background:#f2f7fd}
+  #crtm .t{font-weight:600}
+  #crtm .m{color:#556}
+  #crtm .mine{color:#0a7d33;font-weight:600}
+  #crtm .e{padding:8px 12px;color:#667}
+  #crtm .f{padding:6px 12px 10px;color:#889;font-size:11px}`;
+
+  function ensurePanel() {
+    if (panel && document.body.contains(panel)) return panel;
+    if (!document.body) return null;
+    if (!document.getElementById('crtm-style')) {
+      const st = document.createElement('style');
+      st.id = 'crtm-style';
+      st.textContent = CSS;
+      document.head.appendChild(st);
+    }
+    panel = document.createElement('div');
+    panel.id = 'crtm';
+    panel.addEventListener('click', (ev) => {
+      const t = ev.target.closest('[data-k]');
+      if (t) {
+        const k = t.getAttribute('data-k');
+        const v = t.getAttribute('data-v');
+        if (k === 'locset') { state.editLocs = !state.editLocs; render(); } else if (k === 'mine') toggleMine(v);
+        else if (k === 'full') { state.prefs.full = !state.prefs.full; savePrefs(); render(); } else if (k === 'flag') { state.prefs[v] = !state.prefs[v]; if (v === 'twoCol') state.prefs.twoColChosen = true; savePrefs(); render(); if (v === 'evening') refresh(); } else if (k === 'clear') { state.prefs.dates = []; savePrefs(); render(); refresh(); } else toggle(k, v);
+      } else if (ev.target.closest('.h') && !state.prefs.full) {
+        state.prefs.collapsed = !state.prefs.collapsed;
+        savePrefs();
+        render();
+      }
+    });
+    panel.addEventListener('change', (ev) => {
+      const sel = ev.target.closest('select[data-lvl]');
+      if (!sel) return;
+      const pr = state.prefs;
+      const v = Number(sel.value);
+      if (sel.getAttribute('data-lvl') === 'lo') { pr.levelLo = v; if (pr.levelHi < v) pr.levelHi = v; }
+      else { pr.levelHi = v; if (pr.levelLo > v) pr.levelLo = v; }
+      savePrefs();
+      render();
+    });
+    document.body.appendChild(panel);
+    return panel;
+  }
+
+  function chips(key, opts, selected) {
+    return opts.map((o) => {
+      const on = selected.includes(o.id);
+      return `<span class="c${on ? ' on' : ''}" data-k="${key}" data-v="${esc(o.id)}"${on && o.color ? ` style="background:${o.color};border-color:${o.color}"` : ''}>${esc(o.label)}</span>`;
+    }).join('');
+  }
+  // Two rows of 7 (the next 14 days from today); click a cell to toggle that date.
+  function locEditor() {
+    if (!state.editLocs) return '';
+    if (!state.avail.length) return '<div class="le">Waiting for the site’s list…</div>';
+    const mine = state.locs.map((l) => l.id);
+    return `<div class="le">Locations you care about (set once; the first you pick is preferred/closest):<br>${state.avail.map((a) => `<span class="c${mine.includes(a.id) ? ' on' : ''}" data-k="mine" data-v="${esc(a.id)}">${esc(a.label)}</span>`).join('')}</div>`;
+  }
+  function dateChips(selected) {
+    const cells = upcomingDates().map((x) => {
+      const wd = x.d.toLocaleDateString('en-US', { weekday: 'short' });
+      const we = x.d.getDay() === 0 || x.d.getDay() === 6;
+      return `<span class="dc${selected.includes(x.key) ? ' on' : ''}${we ? ' we' : ''}${x.today ? ' today' : ''}" data-k="dates" data-v="${x.key}" title="${x.today ? 'Today' : ''}"><i>${wd}</i><b>${x.d.getDate()}</b></span>`;
+    }).join('');
+    return `<div class="dg">${cells}</div>` + (selected.length ? '<span class="c" data-k="clear">clear dates</span>' : '');
+  }
+
+  function dayLabel(d) {
+    return d ? d.toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' }) : 'Date unknown';
+  }
+  function clock(d) {
+    if (!d) return '';
+    const h = d.getHours(), m = d.getMinutes();
+    return `${h % 12 || 12}${m ? ':' + pad(m) : ''}${h >= 12 ? 'p' : 'a'}`;
+  }
+
+  const money = (n) => '$' + (Math.round(n * 100) % 100 ? n.toFixed(2) : String(Math.round(n)));
+  // Cost filter: "Deals only" keeps just the cheap ones; expensive rows are hidden unless "Show expensive" is on.
+  const passCost = (e) => (!state.prefs.dealsOnly || e.deal) && (state.prefs.showExpensive || !e.pricey);
+  function clsOf(e) {
+    const p = state.prefs;
+    if (!e.level) return 'fit'; // e.g. "ALL LEVELS"
+    if (e.level.hi < p.levelLo) return 'low';
+    if (e.level.lo > p.levelHi) return 'high';
+    return 'fit';
+  }
+  function row(e, dim) {
+    e.cls = clsOf(e);
+    const href = `/Online/Events/Details/${ORG}/${e.nextReservationNumber}?resId=${e.nextReservationId}`;
+    const time = `${clock(e.dt)}${e.dtEnd ? '–' + clock(e.dtEnd) : ''}`;
+    const org = (e.organizers || []).map((o) => o.fullName || o.FullName).filter(Boolean).join(', ');
+    const hrs = e.mins ? e.mins / 60 : 0;
+    const dur = e.mins === 90 ? '<span class="tag d90">1.5 hr ★</span>'
+      : e.mins === 60 ? '<span class="tag d60">1 hr</span>'
+      : e.mins ? `<span class="tag d60">${Math.round(hrs * 100) / 100} hr</span>` : '';
+    const lvl = !e.level ? '' : e.cls === 'high' ? `<span class="tag hi">${esc('high level ' + e.level.text)}</span>`
+      : e.cls === 'low' ? `<span class="tag lo">${esc('low level ' + e.level.text)}</span>`
+      : `<span class="tag lo">${esc(e.level.text)}</span>`;
+    const price = e.drop ? `${money(e.drop)} drop-in`
+      : e.full ? `no drop-in (series only: ${money(e.full)} for ${e.n})` : (e.displayCostText || '');
+    const deal = e.deal ? `<span class="badge deal">👍 DEAL ${money(e.drop)} · ${Math.round(e.mins / 6) / 10} hr</span>` : '';
+    const pricey = e.pricey ? `<span class="badge cost">💸 EXPENSIVE ${money(e.drop)} · ${Math.round(e.mins / 6) / 10} hr</span>` : '';
+    const meta = [e.slotsInfo, price].filter(Boolean).join(' · ') + (e.isTaxable ? ' + tax' : '');
+    const nameTxt = e.nameShown || String(e.eventName || '').replace(/\s+/g, ' ').trim();
+    const pill = e.loc ? `<span class="pill" style="background:${e.loc.color}">${esc(e.loc.label)}</span>` : '';
+    return `<a class="r${e.loc ? ' loc' : ''}${dim ? ' dim' : ''}${e.deal ? ' deal' : ''}${e.pricey ? ' pricey' : ''}"${e.loc ? ` style="--lc:${e.loc.color}"` : ''} href="${esc(href)}"><div class="t">${esc(time)} ${dur} ${pill} ${esc(e.type ? e.type.short : '')} · ${esc(nameTxt)} ${lvl}</div>
+      <div class="m">${deal}${pricey}${e.mine ? '<span class="mine">✓ you’re in</span> · ' : ''}${esc(meta)}${org ? ' · ' + esc(org) : ''}</div></a>`;
+  }
+
+  function render() {
+    const p = ensurePanel();
+    if (!p) return;
+    const pr = state.prefs;
+    const n = state.groups.reduce((s, g) => s + g.items.filter((e) => clsOf(e) === 'fit' && passCost(e)).length, 0);
+    p.className = (pr.full ? 'full' : '') + (pr.twoCol && !pr.full ? ' two' : '');
+    document.documentElement.style.overflow = pr.full ? 'hidden' : '';
+    const head = `<div class="h"><b>Tennis filter</b><span>${state.busy ? 'loading…' : n + ' at your level'}
+      <span class="fb" data-k="full" data-v="x">${pr.full ? '✕ Back to site (Esc)' : '⛶ Full page'}</span>${pr.full ? '' : pr.collapsed ? ' ▾' : ' ▴'}</span></div>`;
+    if (pr.collapsed && !pr.full) { p.innerHTML = head; return; }
+    const lvlSel = (which, val) => `<select data-lvl="${which}">${LEVEL_STEPS.map((x) => `<option value="${x}"${x === val ? ' selected' : ''}>${x.toFixed(1)}</option>`).join('')}</select>`;
+
+    let body = `<div class="ctl"><div class="g"><small>Location <span class="gear" data-k="locset" data-v="x" title="Choose which locations you care about (set once)">⚙ ${state.editLocs ? 'done' : 'set'}</span></small>${chips('locations', state.locs, pr.locations)}${locEditor()}
+      <small>Type</small>${chips('types', TYPES, pr.types)}
+      <small>My level</small>${lvlSel('lo', pr.levelLo)} to ${lvlSel('hi', pr.levelHi)}
+      <small>Time · level</small><span class="c${pr.evening ? ' on' : ''}" data-k="flag" data-v="evening">Evening (${EVENING_FROM % 12 || 12}${EVENING_FROM >= 12 ? 'pm' : 'am'}+)</span><span class="c${pr.showLow ? ' on' : ''}" data-k="flag" data-v="showLow">Show too-low</span><span class="c${pr.showHigh ? ' on' : ''}" data-k="flag" data-v="showHigh">Show too-high</span>
+      <small>Layout</small><span class="c${pr.twoCol ? ' on' : ''}" data-k="flag" data-v="twoCol">Two columns</span>
+      <small>Cost</small><span class="c${pr.dealsOnly ? ' on' : ''}" data-k="flag" data-v="dealsOnly" title="${GOOD_DEAL_MAX} or less for 1.5 hr or more">👍 Deals only</span><span class="c${pr.showExpensive ? ' on' : ''}" data-k="flag" data-v="showExpensive" title="1 hr at ${PRICEY_1HR_MIN}+">Show expensive</span>
+      <small>Date (none = each event's next date)</small>${dateChips(pr.dates)}</div></div><div class="res">`;
+
+    if (state.status) body += `<div class="e">${esc(state.status)}</div>`;
+    const byTime = (a, b) => a.ts - b.ts || (a.loc ? a.loc.idx : 99) - (b.loc ? b.loc.idx : 99);
+    // One day's rows (or one location's rows, in two-column mode): fit first, then the optional too-high / too-low sections.
+    const block = (items) => {
+      let out = '';
+      const inCls = (c) => items.filter((e) => clsOf(e) === c && (!pr.dealsOnly || e.deal)).sort(byTime);
+      let fit = inCls('fit'), high = inCls('high'), low = inCls('low');
+      let hiddenExp = 0;
+      if (!pr.showExpensive) {
+        const strip = (a, counted) => { const k = a.filter((e) => !e.pricey); if (counted) hiddenExp += a.length - k.length; return k; };
+        fit = strip(fit, true); high = strip(high, pr.showHigh); low = strip(low, pr.showLow);
+      }
+      if (!fit.length) out += `<div class="e">${pr.dealsOnly ? 'No deals at your level.' : 'Nothing open at your level.'}</div>`;
+      out += fit.map(row).join('');
+      if (hiddenExp) out += `<div class="sub">+${hiddenExp} expensive, hidden</div>`;
+      if (high.length) {
+        out += pr.showHigh
+          ? `<div class="sub">Too high (${high.length})</div>` + high.map((e) => row(e, true)).join('')
+          : `<div class="sub">+${high.length} too high, hidden</div>`;
+      }
+      if (low.length) {
+        out += pr.showLow
+          ? `<div class="sub">Too low (${low.length})</div>` + low.map((e) => row(e, true)).join('')
+          : `<div class="sub">+${low.length} too low, hidden</div>`;
+      }
+      return out;
+    };
+    const cols = state.locs.filter((l) => !pr.locations.length || pr.locations.includes(l.id));
+    for (const g of state.groups) {
+      body += `<div class="d">${esc(g.label)}</div>`;
+      if (pr.twoCol && cols.length > 1) {
+        body += `<div class="cols" style="grid-template-columns:repeat(${cols.length},minmax(0,1fr))">` + cols.map((l) =>
+          `<div class="col"><div class="colh" style="border-color:${l.color};color:${l.color}">${esc(l.label)}</div>${block(g.items.filter((e) => e.loc && e.loc.id === l.id))}</div>`
+        ).join('') + '</div>';
+      } else body += block(g.items);
+    }
+    body += `<div class="f">Open events only · each date is asked of the site separately, so spots are that day's</div>`;
+    p.innerHTML = head + `<div class="bd">${body}</div></div>`;
+  }
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && state.prefs.full && panel) { state.prefs.full = false; savePrefs(); render(); }
+  });
+
+  // Show the panel only on the events list route (the site is a SPA).
+  function sync() {
+    const on = location.pathname.toLowerCase().startsWith('/online/events/list/');
+    if (!on) { if (panel) { panel.remove(); panel = null; document.documentElement.style.overflow = ''; } return; }
+    if (!panel || !document.body.contains(panel)) { render(); if (state.template && !state.groups.length && !state.busy) refresh(); }
+  }
+  updateLocs();
+  setInterval(sync, 500);
+
+  // Debug helpers: __crtm.dump() in the console shows what the panel is showing.
+  window.__crtm = {
+    state,
+    cache,
+    refresh,
+    matches,
+    categoryIds,
+    dump: () => console.table(state.groups.flatMap((g) => g.items.map((e) => ({ day: g.label, cat: e.categoryName, name: e.eventName, start: e.next_EventStartDateTime, slots: e.slotsInfo })))),
+  };
+})();
