@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gorin Tennis Tweaks (CourtReserve)
 // @namespace    https://app.courtreserve.com
-// @version      0.19
+// @version      0.20
 // @description  Gorin Sports events list: always open-only, your locations (set once, toggle any time) × Adult Point Play/Clinic, and pick the exact dates you want (each date shows that day's spots).
 // @author       haakon
 // @homepageURL  https://github.com/haakons/GorinTennisTweaks
@@ -21,7 +21,9 @@
   // Locations are read from the site's category names ("BELLEVUE ADULT TENNIS CLINIC" -> Bellevue): the text before the type.
   // Which ones you care about is set once in the panel (gear next to "Location"); the first is the preferred/closest one.
   const DEFAULT_LOCATIONS = ['bellevue', 'redmond'];
-  const PALETTE = ['#0e8a6b', '#d9822b', '#6a4fc2', '#c2417a', '#2a7fba', '#8a8f1c'];
+  // Location colors, in the order you picked them. No greens or reds: green means cheap/good and red means pricy, and
+  // no blue, which marks "on" in the other buttons.
+  const PALETTE = ['#6a4fc2', '#d9822b', '#8b5e3c', '#a0469b', '#4a6278', '#b8860b'];
   const TYPES = [
     { id: 'pointplay', label: 'Adult Point Play', short: 'Point Play', re: /adult\s+point\s*play/i },
     { id: 'clinic', label: 'Adult Clinic', short: 'Clinic', re: /adult\s+(tennis\s+)?clinic/i },
@@ -43,10 +45,11 @@
     { id: 'regular', label: 'Regular', title: 'neither cheap nor expensive' },
     { id: 'expensive', label: '💸 Pricy', title: `1 hr at ${'$' + PRICEY_1HR_MIN} or more` },
   ];
-  const LEVELS = [
-    { id: 'low', label: 'Low', title: 'entirely below your range (or intro)' },
-    { id: 'fit', label: 'Just right', title: 'overlaps your range' },
-    { id: 'high', label: 'High', title: 'entirely above your range' },
+  // The Level button's sections are labeled with your range from Settings, e.g. "< 3.0 | 3.0–4.0 | > 4.0".
+  const levelOpts = (lo, hi) => [
+    { id: 'low', label: `< ${lo.toFixed(1)}`, title: `Low: the event's whole range is below ${lo.toFixed(1)} (or intro)` },
+    { id: 'fit', label: `${lo.toFixed(1)}–${hi.toFixed(1)}`, title: 'Just right: the event\'s range overlaps yours' },
+    { id: 'high', label: `> ${hi.toFixed(1)}`, title: `High: the event's whole range is above ${hi.toFixed(1)}` },
   ];
   const DAYS_AHEAD = 14;
   const CACHE_MS = 90 * 1000;
@@ -479,6 +482,13 @@
   #crtm .c.dt{padding:3px 7px;text-align:center;min-width:46px}
   #crtm .c.we:not(.on){background:#fff6e5}
   #crtm .d{margin:8px 0 0;padding:4px 12px;background:#eef2f7;font-weight:600;position:sticky;top:34px;z-index:1}
+  #crtm .colbar{display:grid;position:sticky;top:34px;z-index:2;background:#fff}
+  #crtm .colbar .colh{text-align:center;line-height:18px}
+  #crtm .colbar .colh+.colh{box-shadow:inset 1px 0 0 #e1e6ee}
+  #crtm .colbar~.d{top:60px}
+  #crtm.full .colbar{top:0}
+  #crtm.full .colbar~.d{top:26px}
+  #crtm.full .colbar.one{max-width:980px}
   #crtm .r{display:block;padding:6px 12px;border-bottom:1px solid #eef0f3;color:inherit;text-decoration:none}
   #crtm a.r:hover{background:#f2f7fd}
   #crtm .t{font-weight:600}
@@ -622,7 +632,7 @@
 
     let body = `<div class="ctl"><div class="g"><small>Location</small>${seg('locations', state.locs, pr.locations)}
       <small>Type</small>${seg('types', TYPES, pr.types)}
-      <small>Level <span class="gear" data-k="settings" data-v="x" title="Change your level range in Settings">${pr.levelLo.toFixed(1)}–${pr.levelHi.toFixed(1)}</span></small>${seg('levels', LEVELS, pr.levels)}
+      <small>Level <span class="gear" data-k="settings" data-v="x" title="Change your level range in Settings">⚙ change</span></small>${seg('levels', levelOpts(pr.levelLo, pr.levelHi), pr.levels)}
       <small>Time of day</small>${seg('times', TIMES, pr.times)}
       <small>Cost</small>${seg('costs', COSTS, pr.costs)}
       <small>Date (none = each event's next date)</small>${dateChips(pr.dates)}</div></div><div class="res">`;
@@ -658,15 +668,19 @@
     };
     const cols = state.locs.filter((l) => !pr.locations.length || pr.locations.includes(l.id));
     const split = pr.twoCol && cols.length > 1;
-    // One column with one location: name it once at the top instead of on every row.
-    if (!split && cols.length === 1 && state.groups.length) {
-      body += `<div class="colh" style="border-color:${cols[0].color};color:${cols[0].color}">${esc(cols[0].label)}</div>`;
+    // Locations are named once, centered, in a bar at the top that stays put while you scroll (one cell per column, or a
+    // single cell when one location is on); the days below don't repeat them.
+    const grid = `grid-template-columns:repeat(${cols.length},minmax(0,1fr))`;
+    const named = split ? cols : cols.length === 1 ? cols : [];
+    if (named.length && state.groups.length) {
+      body += `<div class="colbar${split ? '' : ' one'}" style="${grid}">` + named.map((l) =>
+        `<div class="colh" style="border-color:${l.color};color:${l.color}">${esc(l.label)}</div>`).join('') + '</div>';
     }
     for (const g of state.groups) {
       body += `<div class="d">${esc(g.label)}</div>`;
       if (split) {
-        body += `<div class="cols" style="grid-template-columns:repeat(${cols.length},minmax(0,1fr))">` + cols.map((l) =>
-          `<div class="col"><div class="colh" style="border-color:${l.color};color:${l.color}">${esc(l.label)}</div>${block(g.items.filter((e) => e.loc && e.loc.id === l.id), true)}</div>`
+        body += `<div class="cols" style="${grid}">` + cols.map((l) =>
+          `<div class="col">${block(g.items.filter((e) => e.loc && e.loc.id === l.id), true)}</div>`
         ).join('') + '</div>';
       } else body += block(g.items, cols.length === 1);
     }

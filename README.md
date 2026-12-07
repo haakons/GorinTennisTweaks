@@ -16,11 +16,11 @@ This is a [Tampermonkey](https://www.tampermonkey.net/) userscript for the Gorin
 - **Your locations, set once.** Locations come from the site's category names (e.g. `BELLEVUE ADULT TENNIS CLINIC` → Bellevue). In ⚙ Settings, pick the ones you care about (the first is preferred; each gets a color), then toggle them on and off with the Location button (one section per location). Defaults to Bellevue and Redmond.
 - **Type button:** Adult Point Play | Adult Clinic.
 - **Pick the exact dates** from a two-row grid of the next 14 days. Each date is asked of the site separately, so spots left are *that day's* (the site's list only shows each event's next date). With no date picked you get each event's next date.
-- **Level aware.** Set your range in ⚙ Settings (default 2.5–4.0; the panel shows it next to *Level*) and the level read from the event name is shown once as a tag. The Level button (Low | Just right | High) picks which to show; Just right is on by default. Too-high and too-low events shown alongside Just right are listed after it, dimmed.
+- **Level aware.** Set your range in ⚙ Settings (default 2.5–4.0) and the level read from the event name is shown once as a tag. The Level button is labeled with your range, e.g. `< 3.0 | 3.0–4.0 | > 4.0` (below, overlapping, above), and picks which to show; your range is on by default. Too-high and too-low events shown alongside Just right are listed after it, dimmed.
 - **Length and price at a glance.** 1 hr vs 1.5 hr (★ for 1.5), drop-in price only. 👍 DEAL (green) when a 1.5 hr+ session is $40 or less; 💸 PRICY (red) when a 1 hr session is $50 or more.
 - **Cost button:** 👍 Cheap | Regular | 💸 Pricy, each section toggled separately. Cheap and Regular are on by default. Each day shows how many rows at your level are hidden by price.
 - **Time of day button:** Morning (before 12pm) | Afternoon (12–5pm) | Evening (5pm+), each section toggled separately. All on by default.
-- **Two columns** (on by default, in ⚙ Settings): first location left, second right. The location is named once at the top of each column (or of the list, when only one location is on) instead of on every row.
+- **Two columns** (on by default, in ⚙ Settings): first location left, second right. Each location is named once, centered, in a bar at the top of its column that stays visible while you scroll (one bar, when only one location is on); days and rows don't repeat it.
 - Events you or your family are registered in are marked.
 
 Turning off every section of a button (Location, Type, Level, Time of day, Cost) means "any" for that button.
