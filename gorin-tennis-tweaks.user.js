@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gorin Tennis Tweaks (CourtReserve)
 // @namespace    https://app.courtreserve.com
-// @version      0.21
+// @version      0.22
 // @description  Gorin Sports events list: always open-only, your locations (set once, toggle any time) × Adult Point Play/Clinic, and pick the exact dates you want (each date shows that day's spots).
 // @author       haakon
 // @homepageURL  https://github.com/haakons/GorinTennisTweaks
@@ -28,8 +28,12 @@
     // label: full name (tooltip); btn: the Type button's section; short: shown on each row
     { id: 'pointplay', label: 'Adult Point Play', btn: 'Adult PP', short: 'Point Play', re: /adult\s+point\s*play/i },
     { id: 'clinic', label: 'Adult Clinic', btn: 'Adult Clinic', short: 'Clinic', re: /adult\s+(tennis\s+)?clinic/i },
-    { id: 'juniorpp', label: 'Junior Point Play', btn: 'Junior PP', short: 'Junior Point Play', re: /junior\s+point\s*play/i },
+    // Junior: the "<LOCATION> JUNIOR TENNIS PROGRAM" categories, but only events whose name matches JUNIOR_NAME_RE (teen /
+    // competitive training, not the little-kids programs). __crtm.juniors() in the console lists every name and whether it passes.
+    { id: 'juniorpp', label: 'Junior (13+ / high performance / UTR / varsity / tournament)', btn: 'Junior', short: 'Junior',
+      re: /junior\s+(tennis\s+program|point\s*play)/i, nameRe: () => JUNIOR_NAME_RE },
   ];
+  const JUNIOR_NAME_RE = /\b13\s*\+|high\s+performance|\butr\b|varsity|tournament/i;
   // Your NTRP level range is set in the panel (defaults below). Events whose stated range overlaps it are "fit"; entirely above
   // = "too high"; entirely below (or "intro") = "too low"; both hidden unless you tick the chips.
   const LEVEL_STEPS = [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5];
@@ -204,6 +208,7 @@
     if (e.isFull || !e.loc || !e.type) return false;
     if (p.locations.length && !p.locations.includes(e.loc.id)) return false;
     if (p.types.length && !p.types.includes(e.type.id)) return false;
+    if (e.type.nameRe && !e.type.nameRe().test(String(e.eventName || ''))) return false;
     if (p.times.length && e.dt && !p.times.includes(timeOf(e))) return false;
     return true;
   }
@@ -694,5 +699,14 @@
     matches,
     categoryIds,
     dump: () => console.table(state.groups.flatMap((g) => g.items.map((e) => ({ day: g.label, cat: e.categoryName, name: e.eventName, start: e.next_EventStartDateTime, slots: e.slotsInfo })))),
+    // Every open event name in the junior categories (all locations), and whether the Junior filter keeps it.
+    juniors: async () => {
+      const ids = state.categories.filter((c) => /junior/i.test(c.name)).map((c) => c.id);
+      if (!ids.length || !state.template) return console.log('No junior categories loaded yet; reload the events list.');
+      const { items } = await query(ids, null);
+      const seen = new Map();
+      items.forEach((e) => { const n = String(e.eventName || '').trim(); if (!seen.has(n)) seen.set(n, { name: n, category: e.categoryName, shown: JUNIOR_NAME_RE.test(n) }); });
+      console.table([...seen.values()].sort((a, b) => b.shown - a.shown || a.name.localeCompare(b.name)));
+    },
   };
 })();
