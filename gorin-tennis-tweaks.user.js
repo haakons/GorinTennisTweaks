@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gorin Tennis Tweaks (CourtReserve)
 // @namespace    https://app.courtreserve.com
-// @version      0.16
+// @version      0.17
 // @description  Gorin Sports events list: always open-only, your locations (set once, toggle any time) × Adult Point Play/Clinic, and pick the exact dates you want (each date shows that day's spots).
 // @author       haakon
 // @homepageURL  https://github.com/haakons/GorinTennisTweaks
@@ -31,7 +31,18 @@
   const LEVEL_STEPS = [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5];
   const PRICEY_1HR_MIN = 50; // a 1 hr (or shorter) session at or above this drop-in price is expensive; 1.5 hr is not flagged
   const GOOD_DEAL_MAX = 40; // per-session price at or under this for 1.5 hr or longer is marked a deal
-  const EVENING_FROM = 17; // hour (24h): the Evening chip hides anything starting before this
+  const AFTERNOON_FROM = 12; // hour (24h): start times from here are afternoon; before it, morning
+  const EVENING_FROM = 17; // hour (24h): start times from here are evening
+  const TIMES = [
+    { id: 'morning', label: 'Morning', title: `starts before ${AFTERNOON_FROM % 12 || 12}${AFTERNOON_FROM >= 12 ? 'pm' : 'am'}` },
+    { id: 'afternoon', label: 'Afternoon', title: `starts ${AFTERNOON_FROM % 12 || 12}–${EVENING_FROM % 12 || 12}pm` },
+    { id: 'evening', label: 'Evening', title: `starts ${EVENING_FROM % 12 || 12}pm or later` },
+  ];
+  const COSTS = [
+    { id: 'cheap', label: '👍 Cheap', title: `1.5 hr or more at ${'$' + GOOD_DEAL_MAX} or less` },
+    { id: 'regular', label: 'Regular', title: 'neither cheap nor expensive' },
+    { id: 'expensive', label: '💸 Expensive', title: `1 hr at ${'$' + PRICEY_1HR_MIN} or more` },
+  ];
   const DAYS_AHEAD = 14;
   const CACHE_MS = 90 * 1000;
   const DEFAULT_PREFS = {
@@ -42,13 +53,12 @@
     levelLo: 2.5,
     levelHi: 4.0,
     full: false, // take over the whole page
-    showExpensive: false, // expensive rows are hidden unless ticked
-    dealsOnly: false,
+    times: ['morning', 'afternoon', 'evening'], // empty = any time
+    costs: ['cheap', 'regular'], // empty = any price
     twoCol: true, // Bellevue left, Redmond right; on until you change it (twoColChosen)
     twoColChosen: false,
     showLow: false,
     showHigh: false,
-    evening: false,
     collapsed: false,
   };
   const PREFS_KEY = 'crtm:prefs:v2';
@@ -182,9 +192,11 @@
     if (e.isFull || !e.loc || !e.type) return false;
     if (p.locations.length && !p.locations.includes(e.loc.id)) return false;
     if (p.types.length && !p.types.includes(e.type.id)) return false;
-    if (p.evening && e.dt && e.dt.getHours() < EVENING_FROM) return false;
+    if (p.times.length && e.dt && !p.times.includes(timeOf(e))) return false;
     return true;
   }
+  const timeOf = (e) => { const h = e.dt.getHours(); return h < AFTERNOON_FROM ? 'morning' : h < EVENING_FROM ? 'afternoon' : 'evening'; };
+  const costOf = (e) => (e.deal ? 'cheap' : e.pricey ? 'expensive' : 'regular');
 
   // "BELLEVUE ADULT TENNIS CLINIC" -> 'bellevue' (the text before the type); '' if the category isn't one of our types.
   const slug = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, '');
@@ -347,6 +359,13 @@
       const pr = Object.assign({}, DEFAULT_PREFS, saved);
       for (const k of Object.keys(pr)) if (Array.isArray(pr[k])) pr[k] = pr[k].slice(); // don't share the defaults' arrays
       if (!saved.twoColChosen) pr.twoCol = true; // only a deliberate toggle overrides the default
+      // Older versions had single Evening / Deals only / Show expensive flags: carry them over once.
+      if (!saved.times && saved.evening) pr.times = ['evening'];
+      if (!saved.costs && (saved.dealsOnly || saved.showExpensive)) {
+        pr.costs = saved.dealsOnly ? ['cheap'] : ['cheap', 'regular'];
+        if (saved.showExpensive) pr.costs.push('expensive');
+      }
+      delete pr.evening; delete pr.dealsOnly; delete pr.showExpensive;
       return pr;
     } catch (e) {
       return Object.assign({}, DEFAULT_PREFS);
@@ -408,6 +427,13 @@
   #crtm .g small{display:block;color:#667;margin:4px 0 2px;text-transform:uppercase;letter-spacing:.04em;font-size:10px}
   #crtm .c{display:inline-block;margin:0 4px 4px 0;padding:3px 9px;border:1px solid #b9c4d2;border-radius:999px;background:#f5f7fa;cursor:pointer;user-select:none}
   #crtm .c.on{background:#3c76bd;border-color:#3c76bd;color:#fff}
+  #crtm .seg{display:inline-flex;margin:0 4px 4px 0}
+  #crtm .seg .c{margin:0;border-radius:0;position:relative}
+  #crtm .seg .c+.c{margin-left:-1px}
+  #crtm .seg .c.on{z-index:1}
+  #crtm .seg .c.on+.c.on{border-left-color:rgba(255,255,255,.6)}
+  #crtm .seg .c:first-child{border-radius:999px 0 0 999px}
+  #crtm .seg .c:last-child{border-radius:0 999px 999px 0}
   #crtm .gear{cursor:pointer;margin-left:6px;font-size:12px;color:#3c76bd;text-transform:none;letter-spacing:0}
   #crtm .le{margin:2px 0 6px;padding:6px 8px;border:1px dashed #b9c4d2;border-radius:8px;background:#fafbfd;color:#556;font-size:12px}
   #crtm .r{border-left:5px solid transparent}
@@ -453,7 +479,7 @@
         const k = t.getAttribute('data-k');
         const v = t.getAttribute('data-v');
         if (k === 'locset') { state.editLocs = !state.editLocs; render(); } else if (k === 'mine') toggleMine(v);
-        else if (k === 'full') { state.prefs.full = !state.prefs.full; savePrefs(); render(); } else if (k === 'flag') { state.prefs[v] = !state.prefs[v]; if (v === 'twoCol') state.prefs.twoColChosen = true; savePrefs(); render(); if (v === 'evening') refresh(); } else if (k === 'clear') { state.prefs.dates = []; savePrefs(); render(); refresh(); } else toggle(k, v);
+        else if (k === 'full') { state.prefs.full = !state.prefs.full; savePrefs(); render(); } else if (k === 'flag') { state.prefs[v] = !state.prefs[v]; if (v === 'twoCol') state.prefs.twoColChosen = true; savePrefs(); render(); } else if (k === 'clear') { state.prefs.dates = []; savePrefs(); render(); refresh(); } else toggle(k, v);
       } else if (ev.target.closest('.h') && !state.prefs.full) {
         state.prefs.collapsed = !state.prefs.collapsed;
         savePrefs();
@@ -477,9 +503,11 @@
   function chips(key, opts, selected) {
     return opts.map((o) => {
       const on = selected.includes(o.id);
-      return `<span class="c${on ? ' on' : ''}" data-k="${key}" data-v="${esc(o.id)}"${on && o.color ? ` style="background:${o.color};border-color:${o.color}"` : ''}>${esc(o.label)}</span>`;
+      return `<span class="c${on ? ' on' : ''}" data-k="${key}" data-v="${esc(o.id)}"${o.title ? ` title="${esc(o.title)}"` : ''}${on && o.color ? ` style="background:${o.color};border-color:${o.color}"` : ''}>${esc(o.label)}</span>`;
     }).join('');
   }
+  // Same chips joined into one segmented button: rounded outer ends, flat inner edges; each section toggles on its own.
+  const seg = (key, opts, selected) => `<span class="seg">${chips(key, opts, selected)}</span>`;
   // Two rows of 7 (the next 14 days from today); click a cell to toggle that date.
   function locEditor() {
     if (!state.editLocs) return '';
@@ -506,8 +534,8 @@
   }
 
   const money = (n) => '$' + (Math.round(n * 100) % 100 ? n.toFixed(2) : String(Math.round(n)));
-  // Cost filter: "Deals only" keeps just the cheap ones; expensive rows are hidden unless "Show expensive" is on.
-  const passCost = (e) => (!state.prefs.dealsOnly || e.deal) && (state.prefs.showExpensive || !e.pricey);
+  // Cost filter: cheap / regular / expensive chips, each on or off; none on = any price.
+  const passCost = (e) => !state.prefs.costs.length || state.prefs.costs.includes(costOf(e));
   function clsOf(e) {
     const p = state.prefs;
     if (!e.level) return 'fit'; // e.g. "ALL LEVELS"
@@ -515,7 +543,8 @@
     if (e.level.lo > p.levelHi) return 'high';
     return 'fit';
   }
-  function row(e, dim) {
+  // hideLoc: the location is already named once above these rows (column header, or the only location on), so no pill.
+  function row(e, dim, hideLoc) {
     e.cls = clsOf(e);
     const href = `/Online/Events/Details/${ORG}/${e.nextReservationNumber}?resId=${e.nextReservationId}`;
     const time = `${clock(e.dt)}${e.dtEnd ? '–' + clock(e.dtEnd) : ''}`;
@@ -533,7 +562,7 @@
     const pricey = e.pricey ? `<span class="badge cost">💸 EXPENSIVE ${money(e.drop)} · ${Math.round(e.mins / 6) / 10} hr</span>` : '';
     const meta = [e.slotsInfo, price].filter(Boolean).join(' · ') + (e.isTaxable ? ' + tax' : '');
     const nameTxt = e.nameShown || String(e.eventName || '').replace(/\s+/g, ' ').trim();
-    const pill = e.loc ? `<span class="pill" style="background:${e.loc.color}">${esc(e.loc.label)}</span>` : '';
+    const pill = e.loc && !hideLoc ? `<span class="pill" style="background:${e.loc.color}">${esc(e.loc.label)}</span>` : '';
     return `<a class="r${e.loc ? ' loc' : ''}${dim ? ' dim' : ''}${e.deal ? ' deal' : ''}${e.pricey ? ' pricey' : ''}"${e.loc ? ` style="--lc:${e.loc.color}"` : ''} href="${esc(href)}"><div class="t">${esc(time)} ${dur} ${pill} ${esc(e.type ? e.type.short : '')} · ${esc(nameTxt)} ${lvl}</div>
       <div class="m">${deal}${pricey}${e.mine ? '<span class="mine">✓ you’re in</span> · ' : ''}${esc(meta)}${org ? ' · ' + esc(org) : ''}</div></a>`;
   }
@@ -553,46 +582,50 @@
     let body = `<div class="ctl"><div class="g"><small>Location <span class="gear" data-k="locset" data-v="x" title="Choose which locations you care about (set once)">⚙ ${state.editLocs ? 'done' : 'set'}</span></small>${chips('locations', state.locs, pr.locations)}${locEditor()}
       <small>Type</small>${chips('types', TYPES, pr.types)}
       <small>My level</small>${lvlSel('lo', pr.levelLo)} to ${lvlSel('hi', pr.levelHi)}
-      <small>Time · level</small><span class="c${pr.evening ? ' on' : ''}" data-k="flag" data-v="evening">Evening (${EVENING_FROM % 12 || 12}${EVENING_FROM >= 12 ? 'pm' : 'am'}+)</span><span class="c${pr.showLow ? ' on' : ''}" data-k="flag" data-v="showLow">Show too-low</span><span class="c${pr.showHigh ? ' on' : ''}" data-k="flag" data-v="showHigh">Show too-high</span>
+      <div style="margin-top:4px"><span class="c${pr.showLow ? ' on' : ''}" data-k="flag" data-v="showLow">Show too-low</span><span class="c${pr.showHigh ? ' on' : ''}" data-k="flag" data-v="showHigh">Show too-high</span></div>
+      <small>Time of day</small>${seg('times', TIMES, pr.times)}
+      <small>Cost</small>${seg('costs', COSTS, pr.costs)}
       <small>Layout</small><span class="c${pr.twoCol ? ' on' : ''}" data-k="flag" data-v="twoCol">Two columns</span>
-      <small>Cost</small><span class="c${pr.dealsOnly ? ' on' : ''}" data-k="flag" data-v="dealsOnly" title="${GOOD_DEAL_MAX} or less for 1.5 hr or more">👍 Deals only</span><span class="c${pr.showExpensive ? ' on' : ''}" data-k="flag" data-v="showExpensive" title="1 hr at ${PRICEY_1HR_MIN}+">Show expensive</span>
       <small>Date (none = each event's next date)</small>${dateChips(pr.dates)}</div></div><div class="res">`;
 
     if (state.status) body += `<div class="e">${esc(state.status)}</div>`;
     const byTime = (a, b) => a.ts - b.ts || (a.loc ? a.loc.idx : 99) - (b.loc ? b.loc.idx : 99);
     // One day's rows (or one location's rows, in two-column mode): fit first, then the optional too-high / too-low sections.
-    const block = (items) => {
+    // hideLoc: the location is named once above (column header / only one on), so rows don't repeat it.
+    const block = (items, hideLoc) => {
       let out = '';
-      const inCls = (c) => items.filter((e) => clsOf(e) === c && (!pr.dealsOnly || e.deal)).sort(byTime);
-      let fit = inCls('fit'), high = inCls('high'), low = inCls('low');
-      let hiddenExp = 0;
-      if (!pr.showExpensive) {
-        const strip = (a, counted) => { const k = a.filter((e) => !e.pricey); if (counted) hiddenExp += a.length - k.length; return k; };
-        fit = strip(fit, true); high = strip(high, pr.showHigh); low = strip(low, pr.showLow);
-      }
-      if (!fit.length) out += `<div class="e">${pr.dealsOnly ? 'No deals at your level.' : 'Nothing open at your level.'}</div>`;
-      out += fit.map(row).join('');
-      if (hiddenExp) out += `<div class="sub">+${hiddenExp} expensive, hidden</div>`;
+      const inCls = (c) => items.filter((e) => clsOf(e) === c).sort(byTime);
+      const fitAll = inCls('fit');
+      const fit = fitAll.filter(passCost), high = inCls('high').filter(passCost), low = inCls('low').filter(passCost);
+      const hiddenCost = fitAll.length - fit.length;
+      if (!fit.length) out += `<div class="e">Nothing open at your level${hiddenCost ? ' and price' : ''}.</div>`;
+      out += fit.map((e) => row(e, false, hideLoc)).join('');
+      if (hiddenCost) out += `<div class="sub">+${hiddenCost} hidden by price</div>`;
       if (high.length) {
         out += pr.showHigh
-          ? `<div class="sub">Too high (${high.length})</div>` + high.map((e) => row(e, true)).join('')
+          ? `<div class="sub">Too high (${high.length})</div>` + high.map((e) => row(e, true, hideLoc)).join('')
           : `<div class="sub">+${high.length} too high, hidden</div>`;
       }
       if (low.length) {
         out += pr.showLow
-          ? `<div class="sub">Too low (${low.length})</div>` + low.map((e) => row(e, true)).join('')
+          ? `<div class="sub">Too low (${low.length})</div>` + low.map((e) => row(e, true, hideLoc)).join('')
           : `<div class="sub">+${low.length} too low, hidden</div>`;
       }
       return out;
     };
     const cols = state.locs.filter((l) => !pr.locations.length || pr.locations.includes(l.id));
+    const split = pr.twoCol && cols.length > 1;
+    // One column with one location: name it once at the top instead of on every row.
+    if (!split && cols.length === 1 && state.groups.length) {
+      body += `<div class="colh" style="border-color:${cols[0].color};color:${cols[0].color}">${esc(cols[0].label)}</div>`;
+    }
     for (const g of state.groups) {
       body += `<div class="d">${esc(g.label)}</div>`;
-      if (pr.twoCol && cols.length > 1) {
+      if (split) {
         body += `<div class="cols" style="grid-template-columns:repeat(${cols.length},minmax(0,1fr))">` + cols.map((l) =>
-          `<div class="col"><div class="colh" style="border-color:${l.color};color:${l.color}">${esc(l.label)}</div>${block(g.items.filter((e) => e.loc && e.loc.id === l.id))}</div>`
+          `<div class="col"><div class="colh" style="border-color:${l.color};color:${l.color}">${esc(l.label)}</div>${block(g.items.filter((e) => e.loc && e.loc.id === l.id), true)}</div>`
         ).join('') + '</div>';
-      } else body += block(g.items);
+      } else body += block(g.items, cols.length === 1);
     }
     body += `<div class="f">Open events only · each date is asked of the site separately, so spots are that day's</div>`;
     p.innerHTML = head + `<div class="bd">${body}</div></div>`;

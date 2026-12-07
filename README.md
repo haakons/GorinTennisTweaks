@@ -17,12 +17,15 @@ This is a [Tampermonkey](https://www.tampermonkey.net/) userscript for the Gorin
 - **Adult Point Play / Adult Clinic** chips.
 - **Pick the exact dates** from a two-row grid of the next 14 days. Each date is asked of the site separately, so spots left are *that day's* (the site's list only shows each event's next date). With no date picked you get each event's next date.
 - **Level aware.** Set your range (default 2.5–4.0) and the level read from the event name is shown once as a tag. Events at your level come first; too-high and too-low ones are hidden behind chips.
-- **Length and price at a glance.** 1 hr vs 1.5 hr (★ for 1.5), drop-in price only. 👍 DEAL (green) when a 1.5 hr+ session is $40 or less; 💸 EXPENSIVE (red) when a 1 hr session is $50 or more. Expensive rows are hidden by default; *Deals only* shows just the cheap ones.
-- **Evening** chip hides anything starting before 5pm.
-- **Two columns** (on by default): first location left, second right.
+- **Length and price at a glance.** 1 hr vs 1.5 hr (★ for 1.5), drop-in price only. 👍 DEAL (green) when a 1.5 hr+ session is $40 or less; 💸 EXPENSIVE (red) when a 1 hr session is $50 or more.
+- **Cost chips:** 👍 Cheap, Regular, 💸 Expensive, each toggled separately. Cheap and Regular are on by default. Each day shows how many rows at your level are hidden by price.
+- **Time of day chips:** Morning (before 12pm), Afternoon (12–5pm), Evening (5pm+), each toggled separately. All on by default.
+- **Two columns** (on by default): first location left, second right. The location is named once at the top of each column (or of the list, when only one location is on) instead of on every row.
 - Events you or your family are registered in are marked.
 
-Prices and thresholds, the level range's step list, the evening cut-off and the default locations are constants at the top of the script.
+Turning off every chip in a group (Location, Type, Time of day, Cost) means "any" for that group.
+
+Prices and thresholds, the level range's step list, the morning/afternoon/evening cut-offs and the default locations are constants at the top of the script.
 
 ## How it works / privacy
 
