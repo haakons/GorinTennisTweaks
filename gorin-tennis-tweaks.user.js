@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gorin Tennis Tweaks (CourtReserve)
 // @namespace    https://app.courtreserve.com
-// @version      0.17
+// @version      0.18
 // @description  Gorin Sports events list: always open-only, your locations (set once, toggle any time) × Adult Point Play/Clinic, and pick the exact dates you want (each date shows that day's spots).
 // @author       haakon
 // @homepageURL  https://github.com/haakons/GorinTennisTweaks
@@ -43,6 +43,11 @@
     { id: 'regular', label: 'Regular', title: 'neither cheap nor expensive' },
     { id: 'expensive', label: '💸 Expensive', title: `1 hr at ${'$' + PRICEY_1HR_MIN} or more` },
   ];
+  const LEVELS = [
+    { id: 'low', label: 'Low', title: 'entirely below your range (or intro)' },
+    { id: 'fit', label: 'Just right', title: 'overlaps your range' },
+    { id: 'high', label: 'High', title: 'entirely above your range' },
+  ];
   const DAYS_AHEAD = 14;
   const CACHE_MS = 90 * 1000;
   const DEFAULT_PREFS = {
@@ -57,8 +62,7 @@
     costs: ['cheap', 'regular'], // empty = any price
     twoCol: true, // Bellevue left, Redmond right; on until you change it (twoColChosen)
     twoColChosen: false,
-    showLow: false,
-    showHigh: false,
+    levels: ['fit'], // low / fit / high; empty = any level
     collapsed: false,
   };
   const PREFS_KEY = 'crtm:prefs:v2';
@@ -87,7 +91,7 @@
     busy: false,
     locs: [], // [{id,label,color,idx}] your configured locations
     avail: [], // [{id,label}] every location the site has categories for
-    editLocs: false,
+    settingsOpen: false, // the Settings dialog (locations you care about, level range, layout)
   };
   const cache = new Map(); // key -> {t, items, members}
   // updateLocs() runs at startup, once the site's categories are known, and whenever your locations change
@@ -365,7 +369,12 @@
         pr.costs = saved.dealsOnly ? ['cheap'] : ['cheap', 'regular'];
         if (saved.showExpensive) pr.costs.push('expensive');
       }
-      delete pr.evening; delete pr.dealsOnly; delete pr.showExpensive;
+      if (!saved.levels && (saved.showLow || saved.showHigh)) {
+        pr.levels = ['fit'];
+        if (saved.showLow) pr.levels.push('low');
+        if (saved.showHigh) pr.levels.push('high');
+      }
+      delete pr.evening; delete pr.dealsOnly; delete pr.showExpensive; delete pr.showLow; delete pr.showHigh;
       return pr;
     } catch (e) {
       return Object.assign({}, DEFAULT_PREFS);
@@ -431,11 +440,23 @@
   #crtm .seg .c{margin:0;border-radius:0;position:relative}
   #crtm .seg .c+.c{margin-left:-1px}
   #crtm .seg .c.on{z-index:1}
-  #crtm .seg .c.on+.c.on{border-left-color:rgba(255,255,255,.6)}
+  #crtm .seg .c.on+.c.on{box-shadow:inset 1px 0 0 rgba(255,255,255,.6)}
+  #crtm .seg{display:inline-grid;grid-auto-flow:column;width:100%;max-width:290px}
+  #crtm .seg .c{text-align:center;white-space:nowrap}
+  #crtm .seg.s2{grid-auto-columns:1fr}
   #crtm .seg .c:first-child{border-radius:999px 0 0 999px}
   #crtm .seg .c:last-child{border-radius:0 999px 999px 0}
   #crtm .gear{cursor:pointer;margin-left:6px;font-size:12px;color:#3c76bd;text-transform:none;letter-spacing:0}
   #crtm .le{margin:2px 0 6px;padding:6px 8px;border:1px dashed #b9c4d2;border-radius:8px;background:#fafbfd;color:#556;font-size:12px}
+  #crtm .ov{position:fixed;inset:0;z-index:10;background:rgba(20,30,45,.35);display:flex;align-items:center;justify-content:center}
+  #crtm .dlg{width:min(380px,calc(100vw - 32px));max-height:calc(100vh - 32px);overflow:auto;background:#fff;border-radius:12px;box-shadow:0 12px 40px rgba(0,0,0,.3);padding:0 16px 14px}
+  #crtm .dlg small{display:block;color:#667;margin:12px 0 4px;text-transform:uppercase;letter-spacing:.04em;font-size:10px}
+  #crtm .dh{display:flex;align-items:center;justify-content:space-between;margin:0 -16px;padding:10px 16px;border-bottom:1px solid #e1e6ee}
+  #crtm .dh b{font-size:14px}
+  #crtm .dh .x{cursor:pointer;color:#667;font-size:14px;padding:0 4px}
+  #crtm .hint{color:#778;font-size:11px;margin:-2px 0 5px}
+  #crtm .df{margin-top:14px;text-align:right}
+  #crtm .df .c{margin:0;padding:4px 16px}
   #crtm .r{border-left:5px solid transparent}
   #crtm .r.loc{border-left-color:var(--lc);background:color-mix(in srgb,var(--lc) 7%,#fff)}
   #crtm .r.dim{opacity:.62}
@@ -474,11 +495,12 @@
     panel = document.createElement('div');
     panel.id = 'crtm';
     panel.addEventListener('click', (ev) => {
+      if (ev.target.classList.contains('ov')) { state.settingsOpen = false; render(); return; } // click outside the dialog
       const t = ev.target.closest('[data-k]');
       if (t) {
         const k = t.getAttribute('data-k');
         const v = t.getAttribute('data-v');
-        if (k === 'locset') { state.editLocs = !state.editLocs; render(); } else if (k === 'mine') toggleMine(v);
+        if (k === 'settings') { state.settingsOpen = !state.settingsOpen; render(); } else if (k === 'mine') toggleMine(v);
         else if (k === 'full') { state.prefs.full = !state.prefs.full; savePrefs(); render(); } else if (k === 'flag') { state.prefs[v] = !state.prefs[v]; if (v === 'twoCol') state.prefs.twoColChosen = true; savePrefs(); render(); } else if (k === 'clear') { state.prefs.dates = []; savePrefs(); render(); refresh(); } else toggle(k, v);
       } else if (ev.target.closest('.h') && !state.prefs.full) {
         state.prefs.collapsed = !state.prefs.collapsed;
@@ -507,13 +529,26 @@
     }).join('');
   }
   // Same chips joined into one segmented button: rounded outer ends, flat inner edges; each section toggles on its own.
-  const seg = (key, opts, selected) => `<span class="seg">${chips(key, opts, selected)}</span>`;
+  // Every segmented button gets the same total width, whatever its number of sections. Two-section ones split in the
+  // middle, so Location and Type line up.
+  const seg = (key, opts, selected) => `<span class="seg${opts.length === 2 ? ' s2' : ''}">${chips(key, opts, selected)}</span>`;
   // Two rows of 7 (the next 14 days from today); click a cell to toggle that date.
   function locEditor() {
-    if (!state.editLocs) return '';
     if (!state.avail.length) return '<div class="le">Waiting for the site’s list…</div>';
     const mine = state.locs.map((l) => l.id);
-    return `<div class="le">Locations you care about (set once; the first you pick is preferred/closest):<br>${state.avail.map((a) => `<span class="c${mine.includes(a.id) ? ' on' : ''}" data-k="mine" data-v="${esc(a.id)}">${esc(a.label)}</span>`).join('')}</div>`;
+    return state.avail.map((a) => `<span class="c${mine.includes(a.id) ? ' on' : ''}" data-k="mine" data-v="${esc(a.id)}">${esc(a.label)}</span>`).join('');
+  }
+  // Settings you set once: which locations you care about, your level range, layout.
+  function settingsDialog() {
+    if (!state.settingsOpen) return '';
+    const pr = state.prefs;
+    const lvlSel = (which, val) => `<select data-lvl="${which}">${LEVEL_STEPS.map((x) => `<option value="${x}"${x === val ? ' selected' : ''}>${x.toFixed(1)}</option>`).join('')}</select>`;
+    return `<div class="ov"><div class="dlg" role="dialog" aria-label="Settings">
+      <div class="dh"><b>Settings</b><span class="x" data-k="settings" data-v="x" title="Close (Esc)">✕</span></div>
+      <small>Locations you care about</small><div class="hint">The first one you pick is preferred (closest). Switch them on and off in the panel.</div>${locEditor()}
+      <small>My level</small>${lvlSel('lo', pr.levelLo)} to ${lvlSel('hi', pr.levelHi)}
+      <small>Layout</small><span class="c${pr.twoCol ? ' on' : ''}" data-k="flag" data-v="twoCol">Two columns</span>
+      <div class="df"><span class="c on" data-k="settings" data-v="x">Done</span></div></div></div>`;
   }
   function dateChips(selected) {
     const cells = upcomingDates().map((x) => {
@@ -575,17 +610,14 @@
     p.className = (pr.full ? 'full' : '') + (pr.twoCol && !pr.full ? ' two' : '');
     document.documentElement.style.overflow = pr.full ? 'hidden' : '';
     const head = `<div class="h"><b>Tennis filter</b><span>${state.busy ? 'loading…' : n + ' at your level'}
-      <span class="fb" data-k="full" data-v="x">${pr.full ? '✕ Back to site (Esc)' : '⛶ Full page'}</span>${pr.full ? '' : pr.collapsed ? ' ▾' : ' ▴'}</span></div>`;
-    if (pr.collapsed && !pr.full) { p.innerHTML = head; return; }
-    const lvlSel = (which, val) => `<select data-lvl="${which}">${LEVEL_STEPS.map((x) => `<option value="${x}"${x === val ? ' selected' : ''}>${x.toFixed(1)}</option>`).join('')}</select>`;
+      <span class="fb" data-k="settings" data-v="x" title="Locations, level range, layout">⚙ Settings</span><span class="fb" data-k="full" data-v="x">${pr.full ? '✕ Back to site (Esc)' : '⛶ Full page'}</span>${pr.full ? '' : pr.collapsed ? ' ▾' : ' ▴'}</span></div>`;
+    if (pr.collapsed && !pr.full) { p.innerHTML = head + settingsDialog(); return; }
 
-    let body = `<div class="ctl"><div class="g"><small>Location <span class="gear" data-k="locset" data-v="x" title="Choose which locations you care about (set once)">⚙ ${state.editLocs ? 'done' : 'set'}</span></small>${chips('locations', state.locs, pr.locations)}${locEditor()}
-      <small>Type</small>${chips('types', TYPES, pr.types)}
-      <small>My level</small>${lvlSel('lo', pr.levelLo)} to ${lvlSel('hi', pr.levelHi)}
-      <div style="margin-top:4px"><span class="c${pr.showLow ? ' on' : ''}" data-k="flag" data-v="showLow">Show too-low</span><span class="c${pr.showHigh ? ' on' : ''}" data-k="flag" data-v="showHigh">Show too-high</span></div>
+    let body = `<div class="ctl"><div class="g"><small>Location</small>${seg('locations', state.locs, pr.locations)}
+      <small>Type</small>${seg('types', TYPES, pr.types)}
+      <small>Level <span class="gear" data-k="settings" data-v="x" title="Change your level range in Settings">${pr.levelLo.toFixed(1)}–${pr.levelHi.toFixed(1)}</span></small>${seg('levels', LEVELS, pr.levels)}
       <small>Time of day</small>${seg('times', TIMES, pr.times)}
       <small>Cost</small>${seg('costs', COSTS, pr.costs)}
-      <small>Layout</small><span class="c${pr.twoCol ? ' on' : ''}" data-k="flag" data-v="twoCol">Two columns</span>
       <small>Date (none = each event's next date)</small>${dateChips(pr.dates)}</div></div><div class="res">`;
 
     if (state.status) body += `<div class="e">${esc(state.status)}</div>`;
@@ -598,19 +630,20 @@
       const fitAll = inCls('fit');
       const fit = fitAll.filter(passCost), high = inCls('high').filter(passCost), low = inCls('low').filter(passCost);
       const hiddenCost = fitAll.length - fit.length;
-      if (!fit.length) out += `<div class="e">Nothing open at your level${hiddenCost ? ' and price' : ''}.</div>`;
-      out += fit.map((e) => row(e, false, hideLoc)).join('');
-      if (hiddenCost) out += `<div class="sub">+${hiddenCost} hidden by price</div>`;
-      if (high.length) {
-        out += pr.showHigh
-          ? `<div class="sub">Too high (${high.length})</div>` + high.map((e) => row(e, true, hideLoc)).join('')
-          : `<div class="sub">+${high.length} too high, hidden</div>`;
+      // Level button: none on = any level. Too high / too low get their own dimmed section when "Just right" is also on.
+      const want = (c) => !pr.levels.length || pr.levels.includes(c);
+      if (want('fit')) {
+        if (!fit.length) out += `<div class="e">Nothing open at your level${hiddenCost ? ' and price' : ''}.</div>`;
+        out += fit.map((e) => row(e, false, hideLoc)).join('');
+        if (hiddenCost) out += `<div class="sub">+${hiddenCost} hidden by price</div>`;
       }
-      if (low.length) {
-        out += pr.showLow
-          ? `<div class="sub">Too low (${low.length})</div>` + low.map((e) => row(e, true, hideLoc)).join('')
-          : `<div class="sub">+${low.length} too low, hidden</div>`;
-      }
+      const other = (list, c, name) => {
+        if (!list.length) return '';
+        if (!want(c)) return `<div class="sub">+${list.length} ${name}, hidden</div>`;
+        return `<div class="sub">${name.charAt(0).toUpperCase() + name.slice(1)} (${list.length})</div>` + list.map((e) => row(e, want('fit'), hideLoc)).join('');
+      };
+      out += other(high, 'high', 'too high') + other(low, 'low', 'too low');
+      if (!want('fit') && !(want('high') && high.length) && !(want('low') && low.length)) out = `<div class="e">Nothing open.</div>` + out;
       return out;
     };
     const cols = state.locs.filter((l) => !pr.locations.length || pr.locations.includes(l.id));
@@ -628,11 +661,13 @@
       } else body += block(g.items, cols.length === 1);
     }
     body += `<div class="f">Open events only · each date is asked of the site separately, so spots are that day's</div>`;
-    p.innerHTML = head + `<div class="bd">${body}</div></div>`;
+    p.innerHTML = head + `<div class="bd">${body}</div></div>` + settingsDialog();
   }
 
   document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && state.prefs.full && panel) { state.prefs.full = false; savePrefs(); render(); }
+    if (ev.key !== 'Escape' || !panel) return;
+    if (state.settingsOpen) { state.settingsOpen = false; render(); } // Esc closes the dialog first, then full page
+    else if (state.prefs.full) { state.prefs.full = false; savePrefs(); render(); }
   });
 
   // Show the panel only on the events list route (the site is a SPA).
