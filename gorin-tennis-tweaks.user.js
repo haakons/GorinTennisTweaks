@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gorin Tennis Tweaks (CourtReserve)
 // @namespace    https://app.courtreserve.com
-// @version      0.18
+// @version      0.19
 // @description  Gorin Sports events list: always open-only, your locations (set once, toggle any time) × Adult Point Play/Clinic, and pick the exact dates you want (each date shows that day's spots).
 // @author       haakon
 // @homepageURL  https://github.com/haakons/GorinTennisTweaks
@@ -41,7 +41,7 @@
   const COSTS = [
     { id: 'cheap', label: '👍 Cheap', title: `1.5 hr or more at ${'$' + GOOD_DEAL_MAX} or less` },
     { id: 'regular', label: 'Regular', title: 'neither cheap nor expensive' },
-    { id: 'expensive', label: '💸 Expensive', title: `1 hr at ${'$' + PRICEY_1HR_MIN} or more` },
+    { id: 'expensive', label: '💸 Pricy', title: `1 hr at ${'$' + PRICEY_1HR_MIN} or more` },
   ];
   const LEVELS = [
     { id: 'low', label: 'Low', title: 'entirely below your range (or intro)' },
@@ -82,6 +82,10 @@
   } catch (e) { /* ignore */ }
 
   // ---------- State ----------
+  // Note each running copy, so the panel can warn if more than one is installed (they would fight over the page).
+  const VERSION = typeof GM_info !== 'undefined' && GM_info.script ? GM_info.script.version : '?';
+  window.__crtmCopies = (window.__crtmCopies || []).concat(VERSION);
+
   const state = {
     prefs: loadPrefs(),
     template: null, // the page's own ApiLoadEvents request (url, headers, body) — reused for our queries
@@ -443,7 +447,7 @@
   #crtm .seg .c.on+.c.on{box-shadow:inset 1px 0 0 rgba(255,255,255,.6)}
   #crtm .seg{display:inline-grid;grid-auto-flow:column;width:100%;max-width:290px}
   #crtm .seg .c{text-align:center;white-space:nowrap}
-  #crtm .seg.s2{grid-auto-columns:1fr}
+  #crtm .seg{grid-auto-columns:1fr}
   #crtm .seg .c:first-child{border-radius:999px 0 0 999px}
   #crtm .seg .c:last-child{border-radius:0 999px 999px 0}
   #crtm .gear{cursor:pointer;margin-left:6px;font-size:12px;color:#3c76bd;text-transform:none;letter-spacing:0}
@@ -481,17 +485,20 @@
   #crtm .m{color:#556}
   #crtm .mine{color:#0a7d33;font-weight:600}
   #crtm .e{padding:8px 12px;color:#667}
+  #crtm .e.warn{margin:8px 12px;border-radius:8px;background:#fff3cd;color:#6b4300;border:1px solid #e8a100}
   #crtm .f{padding:6px 12px 10px;color:#889;font-size:11px}`;
 
   function ensurePanel() {
     if (panel && document.body.contains(panel)) return panel;
     if (!document.body) return null;
-    if (!document.getElementById('crtm-style')) {
-      const st = document.createElement('style');
+    // Always use this version's CSS, even if another copy of the script already added its own.
+    let st = document.getElementById('crtm-style');
+    if (!st) {
+      st = document.createElement('style');
       st.id = 'crtm-style';
-      st.textContent = CSS;
       document.head.appendChild(st);
     }
+    if (st.textContent !== CSS) st.textContent = CSS;
     panel = document.createElement('div');
     panel.id = 'crtm';
     panel.addEventListener('click', (ev) => {
@@ -529,9 +536,9 @@
     }).join('');
   }
   // Same chips joined into one segmented button: rounded outer ends, flat inner edges; each section toggles on its own.
-  // Every segmented button gets the same total width, whatever its number of sections. Two-section ones split in the
-  // middle, so Location and Type line up.
-  const seg = (key, opts, selected) => `<span class="seg${opts.length === 2 ? ' s2' : ''}">${chips(key, opts, selected)}</span>`;
+  // Every segmented button gets the same total width and equal sections, so two-section splits (Location, Type) line up
+  // with each other, and three-section ones (Level, Time of day, Cost) with each other.
+  const seg = (key, opts, selected) => `<span class="seg">${chips(key, opts, selected)}</span>`;
   // Two rows of 7 (the next 14 days from today); click a cell to toggle that date.
   function locEditor() {
     if (!state.avail.length) return '<div class="le">Waiting for the site’s list…</div>';
@@ -594,7 +601,7 @@
     const price = e.drop ? `${money(e.drop)} drop-in`
       : e.full ? `no drop-in (series only: ${money(e.full)} for ${e.n})` : (e.displayCostText || '');
     const deal = e.deal ? `<span class="badge deal">👍 DEAL ${money(e.drop)} · ${Math.round(e.mins / 6) / 10} hr</span>` : '';
-    const pricey = e.pricey ? `<span class="badge cost">💸 EXPENSIVE ${money(e.drop)} · ${Math.round(e.mins / 6) / 10} hr</span>` : '';
+    const pricey = e.pricey ? `<span class="badge cost">💸 PRICY ${money(e.drop)} · ${Math.round(e.mins / 6) / 10} hr</span>` : '';
     const meta = [e.slotsInfo, price].filter(Boolean).join(' · ') + (e.isTaxable ? ' + tax' : '');
     const nameTxt = e.nameShown || String(e.eventName || '').replace(/\s+/g, ' ').trim();
     const pill = e.loc && !hideLoc ? `<span class="pill" style="background:${e.loc.color}">${esc(e.loc.label)}</span>` : '';
@@ -620,6 +627,9 @@
       <small>Cost</small>${seg('costs', COSTS, pr.costs)}
       <small>Date (none = each event's next date)</small>${dateChips(pr.dates)}</div></div><div class="res">`;
 
+    // Older copies (before 0.19) don't register in __crtmCopies, but each adds its own panel, so count those too.
+    const nCopies = Math.max((window.__crtmCopies || []).length, document.querySelectorAll('#crtm').length);
+    if (nCopies > 1) body += `<div class="e warn">⚠ ${nCopies} copies of this script are running (this one is ${esc(VERSION)}). Disable all but the newest in Tampermonkey, then reload.</div>`;
     if (state.status) body += `<div class="e">${esc(state.status)}</div>`;
     const byTime = (a, b) => a.ts - b.ts || (a.loc ? a.loc.idx : 99) - (b.loc ? b.loc.idx : 99);
     // One day's rows (or one location's rows, in two-column mode): fit first, then the optional too-high / too-low sections.
