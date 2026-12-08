@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gorin Tennis Tweaks (CourtReserve)
 // @namespace    https://app.courtreserve.com
-// @version      0.24
+// @version      0.25
 // @description  Gorin Sports events list: open classes filtered by location, type, level, time and price; plus a Courts view of free court time at Bellevue and Redmond side by side, with prices.
 // @author       haakon
 // @homepageURL  https://github.com/haakons/GorinTennisTweaks
@@ -425,7 +425,6 @@
 
   // ---------- Courts: free court time per location, from the site's own scheduler API ----------
   const tokH = () => (typeof window.requestData === 'string' && window.requestData) || tok.last || '';
-  const tokQ = () => tok.q || tok.first || tokH();
   const courtCfg = new Map(); // sId -> {courts, allIds, costTypeId, interval, open, close}
   const courtCache = new Map(); // 'sId|date' -> {t, items}
   const prices = loadJson(PRICE_KEY, {}); // priceKey -> {t, v}
@@ -434,18 +433,46 @@
   function loadJson(k, dflt) {
     try { const v = JSON.parse(localStorage.getItem(k) || 'null'); return v == null ? dflt : v; } catch (e) { return dflt; }
   }
-  async function getJson(url) {
-    const res = await origFetch(url, {
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json', ReactSubmit: 'true', RequestData: tokH(),
-        UiCulture: 'en-US', 'X-Requested-By': 'ReactApp', 'X-Requested-With': 'XMLHttpRequest' },
-      credentials: 'include',
-      cache: 'no-store',
-    });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    let j;
-    try { j = await res.json(); } catch (e) { throw new Error('the site sent a page instead of data — are you signed in? Reload.'); }
-    if (j && (j.IsValid === false || j.isValid === false)) throw new Error(j.Message || j.message || 'the site rejected the request — reload the page');
-    return j;
+  // Every session token the page has shown us, most likely first. Which one the scheduler API takes isn't certain from
+  // the events page, so on a 401/403 the next is tried; the pair that works is remembered.
+  function tokCands() {
+    const tplH = state.template ? Object.entries(state.template.headers || {}).find(([k]) => k.toLowerCase() === 'requestdata') : null;
+    const all = [typeof window.requestData === 'string' ? window.requestData : '', tok.last, tok.q, tok.first, tplH ? tplH[1] : ''];
+    return [...new Set(all.filter(Boolean))];
+  }
+  let tokPair = null; // {h, q, auth} that last worked
+  const authFails = []; // what was tried for the last failing request (shown by __crtm.courts(); no token values)
+  // GET JSON from the scheduler API. url(q) builds the URL with a query token q (if it needs one).
+  async function getJson(what, url) {
+    const c = tokCands();
+    const jwt = typeof window.jwtToken === 'string' && window.jwtToken ? window.jwtToken : '';
+    const tries = [];
+    if (tokPair) tries.push(tokPair);
+    for (const auth of jwt ? [false, true] : [false]) for (const h of c) for (const q of c) tries.push({ h, q, auth });
+    const seen = new Set();
+    let last = 'no session token on this page yet — reload';
+    authFails.length = 0;
+    for (const t of tries) {
+      const key = `${c.indexOf(t.h)}|${c.indexOf(t.q)}|${t.auth}`;
+      if (seen.has(key) || seen.size >= 16) continue;
+      seen.add(key);
+      const headers = { Accept: 'application/json', 'Content-Type': 'application/json', ReactSubmit: 'true', RequestData: t.h,
+        UiCulture: 'en-US', 'X-Requested-By': 'ReactApp', 'X-Requested-With': 'XMLHttpRequest' };
+      if (t.auth) headers.Authorization = `Bearer ${jwt}`;
+      const res = await origFetch(url(t.q), { headers, credentials: 'include', cache: 'no-store' });
+      if (res.status === 401 || res.status === 403) {
+        last = 'HTTP ' + res.status;
+        authFails.push({ request: what, headerToken: c.indexOf(t.h), urlToken: c.indexOf(t.q), bearer: t.auth, status: res.status });
+        continue;
+      }
+      if (!res.ok) throw new Error(`${what}: HTTP ${res.status}`);
+      let j;
+      try { j = await res.json(); } catch (e) { throw new Error(`${what}: the site sent a page instead of data — are you signed in? Reload.`); }
+      if (j && (j.IsValid === false || j.isValid === false)) throw new Error(`${what}: ${j.Message || j.message || 'the site rejected the request — reload the page'}`);
+      tokPair = t;
+      return j;
+    }
+    throw new Error(`${what}: ${last} (tried ${seen.size} ways with ${c.length} token${c.length === 1 ? '' : 's'} from this page)`);
   }
   // "Redmond Court #7 (Singles Court)" -> "#7 Singles"; "Bellevue Singles Court" -> "Singles"
   const courtShort = (label) => String(label || '').replace(/^\s*(bellevue|redmond|tacoma)\s*/i, '').replace(/\bcourt\b/gi, '')
@@ -454,7 +481,7 @@
 
   async function schedCfg(s) {
     if (courtCfg.has(s.sId)) return courtCfg.get(s.sId);
-    const j = await getJson(`/Online/Reservations/Bookings/${ORG}?sId=${s.sId}`);
+    const j = await getJson(`${s.label} court list`, () => `/Online/Reservations/Bookings/${ORG}?sId=${s.sId}`);
     const d = norm(j.Data || j.data || {});
     const m = norm(d.model || {});
     const raw = (m.courts || []).map(norm);
@@ -484,10 +511,10 @@
       timeZone: 'America/Los_Angeles', browserTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, uiCulture: 'en-US',
       costTypeId: cfg.costTypeId, customSchedulerId: s.sId, selectedCourtIds: cfg.allIds.join(','), selectedInstructorIds: '',
       isAdmin: false, reservationMinInterval: cfg.interval, memberIds: '', memberFamilyId: null, embedCodeId: null,
-      hideReservationDetailsOnMemberPortalScheduler: true, openMatchesOnly: false, requestData: tokQ(), shortDto: true,
+      hideReservationDetailsOnMemberPortalScheduler: true, openMatchesOnly: false, requestData: '', shortDto: true,
     };
     const base = String((window.GLOBAL_CONST && window.GLOBAL_CONST.BACKEND_URL) || BACKEND).replace(/\/+$/, '');
-    const j = await getJson(`${base}/api/scheduler/member-expanded?id=${ORG}&jsonData=${encodeURIComponent(JSON.stringify(D))}&RequestData=${encodeURIComponent(tokQ())}`);
+    const j = await getJson(`${s.label} bookings`, (q) => `${base}/api/scheduler/member-expanded?id=${ORG}&jsonData=${encodeURIComponent(JSON.stringify(Object.assign({}, D, { requestData: q })))}&RequestData=${encodeURIComponent(q)}`);
     const list = Array.isArray(j) ? j : j.Data || j.data || [];
     const items = (Array.isArray(list) ? list : []).map(norm);
     courtCache.set(ck, { t: Date.now(), items });
@@ -1103,8 +1130,11 @@
     },
     // Courts view: what it knows (no token values are shown) and the free start times it is showing.
     courts: () => {
-      console.log({ pageToken: !!tokH(), bookingsToken: tok.q ? 'from scheduler' : tok.first ? 'from page' : tokH() ? 'page current' : 'none',
+      console.log({ pageToken: !!tokH(), tokensSeen: tokCands().length, jwt: typeof window.jwtToken === 'string' && !!window.jwtToken,
+        eventsHeaderNames: state.template ? Object.keys(state.template.headers || {}) : null,
+        working: tokPair ? { headerToken: tokCands().indexOf(tokPair.h), urlToken: tokCands().indexOf(tokPair.q), bearer: tokPair.auth } : null,
         priceRequestLearned: !!state.costTpl, pricesKnown: Object.keys(prices).length, priceError: state.court.priceErr || '' });
+      if (authFails.length) console.table(authFails);
       console.table(state.court.groups.flatMap((g) => g.cols.flatMap((c) => c.slots.map((sl) => ({
         day: g.label, location: c.s.label, start: clock(sl.s), end: clock(sl.e), free: sl.free.map((x) => x.short).join(', '),
         price: (prices[priceKey(c.s, g.key, sl.m, state.prefs.courtDur)] || {}).v,
