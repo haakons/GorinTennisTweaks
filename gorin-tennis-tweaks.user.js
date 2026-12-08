@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gorin Tennis Tweaks (CourtReserve)
 // @namespace    https://app.courtreserve.com
-// @version      0.26
+// @version      0.27
 // @description  Gorin Sports events list: open classes filtered by location, type, level, time and price; plus a Courts view of free court time at Bellevue and Redmond side by side, with prices.
 // @author       haakon
 // @homepageURL  https://github.com/haakons/GorinTennisTweaks
@@ -85,9 +85,7 @@
   const BACKEND = 'https://backend.courtreserve.com'; // used if the page doesn't say (window.GLOBAL_CONST.BACKEND_URL)
   const COURT_CACHE_MS = 60 * 1000;
   const PRICE_TTL_MS = 14 * 864e5; // a quoted price is reused for this long (same location, weekday, start, length)
-  const PRICE_KEY = 'crtm:prices:v1';
-  const COSTTPL_KEY = 'crtm:costtpl:v1';
-  const COST_EP = /Api_CalculateReservationCost/i;
+  const PRICE_KEY = 'crtm:prices:v2';
 
   const DAYS_AHEAD = 14;
   const CACHE_MS = 90 * 1000;
@@ -125,6 +123,8 @@
       );
     }
   } catch (e) { /* ignore */ }
+  // Earlier versions kept a learned price request and prices from it; neither is used any more.
+  try { localStorage.removeItem('crtm:costtpl:v1'); localStorage.removeItem('crtm:prices:v1'); } catch (e) { /* ignore */ }
 
   // ---------- State ----------
   // Note each running copy, so the panel can warn if more than one is installed (they would fight over the page).
@@ -142,7 +142,6 @@
     avail: [], // [{id,label}] every location the site has categories for
     settingsOpen: false, // the Settings dialog (locations you care about, level range, layout)
     court: { groups: [], status: '', busy: false, loaded: false, priceErr: '' },
-    costTpl: loadJson(COSTTPL_KEY, null), // the page's own price request (url, body), learned from its booking dialog
   };
   const cache = new Map(); // key -> {t, items, members}
   // The site's session token for its scheduler API. The page sends it as a RequestData header (and keeps the current one in
@@ -174,7 +173,7 @@
     });
   };
 
-  // Note the page's session token and, when its booking dialog asks for a price, how it asks.
+  // Note the page's session token.
   function watch(url, init, input) {
     const h = toPlain((init && init.headers) || (input && typeof input === 'object' && input.headers) || {});
     const k = Object.keys(h).find((x) => x.toLowerCase() === 'requestdata');
@@ -183,26 +182,6 @@
       const m = url.match(/[?&]RequestData=([^&]+)/);
       if (m) tok.q = decodeURIComponent(m[1]);
     }
-    const body = init && init.body;
-    if (COST_EP.test(url) && body && (typeof body === 'string' || body instanceof URLSearchParams)) learnCost(url, String(body));
-  }
-  // The booking form sends the price request as JSON ({"Start":"20:30:00","End":"9:30 PM","Date":"2026-12-11",
-  // "CourtId":[18092],...}); older pages used a form body. Either is kept as the template (no session token in it).
-  function learnCost(url, body) {
-    let tpl = null;
-    try {
-      const o = JSON.parse(body);
-      if (o && typeof o === 'object' && 'Start' in o && 'Date' in o) tpl = { url, json: true, body: o, end: String(o.End || ''), date: String(o.Date || '') };
-    } catch (e) { /* not JSON */ }
-    if (!tpl) {
-      const p = new URLSearchParams(body);
-      if (!p.has('Start') || !p.has('Date')) return;
-      tpl = { url, body, end: p.get('End') || '', date: p.get('Date') || '' };
-    }
-    state.costTpl = tpl;
-    try { localStorage.setItem(COSTTPL_KEY, JSON.stringify(state.costTpl)); } catch (e) { /* ignore */ }
-    state.court.priceErr = '';
-    if (state.prefs.mode === 'courts') { render(); queuePrices(); }
   }
 
   function toPlain(h) {
@@ -602,20 +581,30 @@
     queuePrices();
   }
 
-  // ---------- Court prices: the site's own quote, asked the way its booking dialog asks ----------
+  // ---------- Court prices: the site's own quote (Api_CalculateReservationCostMemberPortal) ----------
+  // The quote needs your member id and the location's court-rental reservation type. Both are in the booking form's data
+  // (CreateReservation: the read-only request the site makes when you click a free time), asked once per location.
   const priceKey = (s, date, m, dur) => `${s.sId}|${parseDt(date + 'T12:00:00').getDay()}|${m}|${dur}`;
   const hms = (m) => `${pad(Math.floor(m / 60) % 24)}:${pad(m % 60)}:00`;
-  const mdy = (date) => { const [y, mo, d] = date.split('-'); return `${mo}/${d}/${y}`; };
-  // The end time, written the way the page wrote it in the request it was learned from.
-  function likeFmt(sample, m, date) {
-    const H = Math.floor(m / 60) % 24, M = m % 60, s = String(sample || '');
-    if (/[ap]\.?m\b/i.test(s)) {
-      const t = `${H % 12 || 12}:${pad(M)}${/\d:\d\d:\d\d/.test(s) ? ':00' : ''} ${H >= 12 ? 'PM' : 'AM'}`;
-      return /\d\/\d{1,2}\/\d{4}/.test(s) ? `${mdy(date)} ${t}` : t;
+  const ampm = (m) => { const H = Math.floor(m / 60) % 24; return `${H % 12 || 12}:${pad(m % 60)} ${H >= 12 ? 'PM' : 'AM'}`; };
+  const resInfo = new Map(); // sId -> Promise<{typeId, typeName, memberId}>
+  function reservationInfo(s, date, sl) {
+    if (!resInfo.has(s.sId)) {
+      const pr = (async () => {
+        const qs = new URLSearchParams({ isApiCall: 'true', start: `${date}T${hms(sl.m)}`, end: `${date}T${hms(sl.m + 30)}`,
+          courtLabel: sl.free[0].label, customSchedulerId: String(s.sId), availableMinutes: '60' });
+        const j = await getJson(`${s.label} booking form`, () => `/Online/ReservationsApi/CreateReservation/${ORG}?${qs}`);
+        const rm = norm(norm(j.Data || j.data || {}).reservationModel || {});
+        const types = (rm.reservationTypes || []).map(norm).filter((t) => t.canBeBookedByAMember !== false && t.isActive !== false);
+        const name = (t) => String(t.name || t.displayName || '');
+        const t = types.find((x) => /tennis/i.test(name(x)) && /rental/i.test(name(x))) || types.find((x) => /rental/i.test(name(x))) || types[0];
+        if (!t || !rm.registeringMemberId) throw new Error(`${s.label}: the booking form had no court rental type or member id`);
+        return { typeId: t.id, typeName: name(t), memberId: rm.registeringMemberId };
+      })();
+      pr.catch(() => resInfo.delete(s.sId)); // ask again next time
+      resInfo.set(s.sId, pr);
     }
-    if (/^\d{4}-\d\d-\d\dT/.test(s)) return `${date}T${hms(m)}`;
-    if (/^\d{1,2}:\d\d$/.test(s)) return `${pad(H)}:${pad(M)}`;
-    return hms(m);
+    return resInfo.get(s.sId);
   }
   const shownSlots = (slots) => slots.filter((sl) => {
     const h = sl.s.getHours();
@@ -625,14 +614,14 @@
   let pq = [], pActive = 0, pFails = 0;
   const pPending = new Set();
   function queuePrices() {
-    if (!state.costTpl || state.court.priceErr) return;
+    if (state.court.priceErr) return;
     const dur = state.prefs.courtDur;
     for (const g of state.court.groups) for (const c of g.cols) for (const sl of shownSlots(c.slots)) {
       const k = priceKey(c.s, g.key, sl.m, dur);
       const have = prices[k];
       if ((have && Date.now() - have.t < PRICE_TTL_MS) || pPending.has(k) || priceErrs.has(k)) continue;
       pPending.add(k);
-      pq.push({ k, date: g.key, m: sl.m, dur, court: sl.free[0] });
+      pq.push({ k, s: c.s, sl, date: g.key, m: sl.m, dur, court: sl.free[0] });
     }
     pump();
   }
@@ -644,7 +633,7 @@
         .then((v) => { prices[job.k] = { t: Date.now(), v }; pFails = 0; savePrices(); })
         .catch((err) => {
           priceErrs.add(job.k);
-          if (++pFails >= 3) { // stop asking; the learned request probably no longer works
+          if (++pFails >= 3) { // stop asking; the site isn't answering this way any more
             state.court.priceErr = (err && err.message) || String(err);
             pq.forEach((x) => pPending.delete(x.k));
             pq = [];
@@ -654,27 +643,24 @@
     }
   }
   async function fetchPrice(job) {
-    const tpl = state.costTpl;
-    const dateStr = /^\d{4}-\d\d-\d\d/.test(tpl.date || '') ? job.date : mdy(job.date); // same date format as the page used
-    let body, headers;
-    if (tpl.json) {
-      const o = Object.assign({}, tpl.body, { Start: hms(job.m), End: likeFmt(tpl.end, job.m + job.dur, job.date), Date: dateStr });
-      if (job.court && 'CourtId' in o) o.CourtId = Array.isArray(o.CourtId) ? [job.court.id] : job.court.id;
-      if (job.court && job.court.typeId && 'CourtType' in o) o.CourtType = job.court.typeId;
-      body = JSON.stringify(o);
-      headers = { Accept: 'application/json', 'Content-Type': 'application/json', ReactSubmit: 'true', UiCulture: 'en-US',
-        'X-Requested-By': 'ReactApp', 'X-Requested-With': 'XMLHttpRequest', RequestData: (tokPair && tokPair.h) || tokH() };
-    } else {
-      const p = new URLSearchParams(tpl.body);
-      p.set('Start', hms(job.m));
-      p.set('End', likeFmt(tpl.end, job.m + job.dur, job.date));
-      p.set('Date', dateStr);
-      if (job.court && p.has('CourtId')) p.set('CourtId', String(job.court.id));
-      if (job.court && job.court.typeId && p.has('CourtType')) p.set('CourtType', String(job.court.typeId));
-      body = p.toString();
-      headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
-    }
-    const res = await origFetch(tpl.url, { method: 'POST', headers, credentials: 'include', body });
+    const info = await reservationInfo(job.s, job.date, job.sl);
+    // Same body the booking form sends (seen in a HAR of it), for one court and no other players.
+    const body = {
+      Start: hms(job.m), End: ampm(job.m + job.dur), Date: job.date, CourtType: job.court.typeId, CourtId: [job.court.id],
+      ResourceIds: [], MiscFees: [], ReservationTypeId: info.typeId, RegisteringMemberId: info.memberId,
+      RegisteringOrganizationMemberId: null, InstructorId: null, NumberOfGuests: 0, SelectedNumberOfGuests: 0,
+      MembersString: '[]', GuestsString: '[]', IsOpenReservation: false, ReservationId: null, IsAllowedToEditPlayers: true,
+      FeeResponsibility: null, AuthUserId: info.memberId, IsMobileLayout: false, IsFamilyMember: false, IsModernTemplate: true,
+      RefillMemberDisclosures: true,
+    };
+    const url = `/Online/AjaxController/Api_CalculateReservationCostMemberPortal?id=${ORG}&authUserId=${encodeURIComponent(info.memberId)}&uiCulture=en-US&isMobileLayout=false&isModernTemplate=true`;
+    const res = await origFetch(url, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', ReactSubmit: 'true', UiCulture: 'en-US',
+        'X-Requested-By': 'ReactApp', 'X-Requested-With': 'XMLHttpRequest', RequestData: (tokPair && tokPair.h) || tokH() },
+      credentials: 'include',
+      body: JSON.stringify(body),
+    });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const j = await res.json();
     const L = j && (j.totalCost != null || j.TotalCost != null) ? j : (j && (j.data || j.Data)) || {};
@@ -979,8 +965,7 @@
       const pz = priceOf(s, g, sl);
       const v = pz ? pz.v : null;
       const t = tierOf(ranges, s, dur, v);
-      const price = !state.costTpl ? ''
-        : v == null ? (priceErrs.has(priceKey(s, g.key, sl.m, dur)) || C.priceErr ? '<span class="tag lo">price ?</span>' : '<span class="tag lo">$…</span>')
+      const price = v == null ? (priceErrs.has(priceKey(s, g.key, sl.m, dur)) || C.priceErr ? '<span class="tag lo">price ?</span>' : '<span class="tag lo">$…</span>')
         : t === 'offpeak' ? `<span class="badge deal">👍 ${money(v)} off-peak</span>`
         : t === 'prime' ? `<span class="badge cost">💸 ${money(v)} prime</span>`
         : `<span class="tag lo">${money(v)}</span>`;
@@ -1010,11 +995,7 @@
 
     let res = '';
     if (C.status) res += `<div class="e">${esc(C.status)}</div>`;
-    if (!state.costTpl) {
-      res += `<div class="e warn">Prices: open <a href="/Online/Reservations/Bookings/${ORG}?sId=${SCHEDULERS[0].sId}">Book a Court</a>, click any free time so the booking form shows its price (don't book), then come back. The panel then asks the site the same way for each start time.</div>`;
-    } else if (C.priceErr) {
-      res += `<div class="e warn">Prices stopped: ${esc(C.priceErr)}. Open a court's booking form once more (don't book) so the panel can relearn the request.</div>`;
-    }
+    if (C.priceErr) res += `<div class="e warn">Prices stopped: ${esc(C.priceErr)}. Reload the page to try again.</div>`;
     const sch = courtScheds();
     const cols0 = sch.map((s) => { const i = SCHEDULERS.indexOf(s); return { s, i, color: colorOf(s, i) }; });
     const split = pr.twoCol && cols0.length > 1;
@@ -1152,7 +1133,7 @@
       console.log({ pageToken: !!tokH(), tokensSeen: tokCands().length, jwt: typeof window.jwtToken === 'string' && !!window.jwtToken,
         eventsHeaderNames: state.template ? Object.keys(state.template.headers || {}) : null,
         working: tokPair ? { headerToken: tokCands().indexOf(tokPair.h), urlToken: tokCands().indexOf(tokPair.q), bearer: tokPair.auth } : null,
-        priceRequestLearned: !!state.costTpl, pricesKnown: Object.keys(prices).length, priceError: state.court.priceErr || '' });
+        priceTypes: [...resInfo.keys()], pricesKnown: Object.keys(prices).length, priceError: state.court.priceErr || '' });
       if (authFails.length) console.table(authFails);
       console.table(state.court.groups.flatMap((g) => g.cols.flatMap((c) => c.slots.map((sl) => ({
         day: g.label, location: c.s.label, start: clock(sl.s), end: clock(sl.e), free: sl.free.map((x) => x.short).join(', '),
