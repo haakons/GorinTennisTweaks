@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gorin Tennis Tweaks (CourtReserve)
 // @namespace    https://app.courtreserve.com
-// @version      0.25
+// @version      0.26
 // @description  Gorin Sports events list: open classes filtered by location, type, level, time and price; plus a Courts view of free court time at Bellevue and Redmond side by side, with prices.
 // @author       haakon
 // @homepageURL  https://github.com/haakons/GorinTennisTweaks
@@ -74,12 +74,12 @@
     { id: '90', label: '1.5 hr' },
     { id: '120', label: '2 hr' },
   ];
-  // Price tiers, relative to the prices the site quoted for that location and length: the lowest is off-peak, the highest
-  // prime, anything between regular.
+  // Price tiers, relative to the prices the site quoted for that location and length: the range lowest..highest is split
+  // in thirds; the bottom third is off-peak, the top third prime, the middle regular.
   const COURT_COSTS = [
-    { id: 'offpeak', label: '👍 Off-peak', title: 'the lowest price seen for this location and length' },
-    { id: 'regular', label: 'Regular', title: 'between the lowest and highest price' },
-    { id: 'prime', label: '💸 Prime', title: 'the highest price seen for this location and length' },
+    { id: 'offpeak', label: '👍 Off-peak', title: 'bottom third of the prices seen for this location and length' },
+    { id: 'regular', label: 'Regular', title: 'middle third of the prices seen' },
+    { id: 'prime', label: '💸 Prime', title: 'top third of the prices seen for this location and length' },
   ];
   const COURT_DAYS = 8; // today + the 7 days ahead the site lets members book
   const BACKEND = 'https://backend.courtreserve.com'; // used if the page doesn't say (window.GLOBAL_CONST.BACKEND_URL)
@@ -186,10 +186,20 @@
     const body = init && init.body;
     if (COST_EP.test(url) && body && (typeof body === 'string' || body instanceof URLSearchParams)) learnCost(url, String(body));
   }
+  // The booking form sends the price request as JSON ({"Start":"20:30:00","End":"9:30 PM","Date":"2026-12-11",
+  // "CourtId":[18092],...}); older pages used a form body. Either is kept as the template (no session token in it).
   function learnCost(url, body) {
-    const p = new URLSearchParams(body);
-    if (!p.has('Start') || !p.has('Date')) return;
-    state.costTpl = { url, body, end: p.get('End') || '' };
+    let tpl = null;
+    try {
+      const o = JSON.parse(body);
+      if (o && typeof o === 'object' && 'Start' in o && 'Date' in o) tpl = { url, json: true, body: o, end: String(o.End || ''), date: String(o.Date || '') };
+    } catch (e) { /* not JSON */ }
+    if (!tpl) {
+      const p = new URLSearchParams(body);
+      if (!p.has('Start') || !p.has('Date')) return;
+      tpl = { url, body, end: p.get('End') || '', date: p.get('Date') || '' };
+    }
+    state.costTpl = tpl;
     try { localStorage.setItem(COSTTPL_KEY, JSON.stringify(state.costTpl)); } catch (e) { /* ignore */ }
     state.court.priceErr = '';
     if (state.prefs.mode === 'courts') { render(); queuePrices(); }
@@ -645,18 +655,26 @@
   }
   async function fetchPrice(job) {
     const tpl = state.costTpl;
-    const p = new URLSearchParams(tpl.body);
-    p.set('Start', hms(job.m));
-    p.set('End', likeFmt(tpl.end, job.m + job.dur, job.date));
-    p.set('Date', mdy(job.date));
-    if (job.court && p.has('CourtId')) p.set('CourtId', String(job.court.id));
-    if (job.court && job.court.typeId && p.has('CourtType')) p.set('CourtType', String(job.court.typeId));
-    const res = await origFetch(tpl.url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      credentials: 'include',
-      body: p.toString(),
-    });
+    const dateStr = /^\d{4}-\d\d-\d\d/.test(tpl.date || '') ? job.date : mdy(job.date); // same date format as the page used
+    let body, headers;
+    if (tpl.json) {
+      const o = Object.assign({}, tpl.body, { Start: hms(job.m), End: likeFmt(tpl.end, job.m + job.dur, job.date), Date: dateStr });
+      if (job.court && 'CourtId' in o) o.CourtId = Array.isArray(o.CourtId) ? [job.court.id] : job.court.id;
+      if (job.court && job.court.typeId && 'CourtType' in o) o.CourtType = job.court.typeId;
+      body = JSON.stringify(o);
+      headers = { Accept: 'application/json', 'Content-Type': 'application/json', ReactSubmit: 'true', UiCulture: 'en-US',
+        'X-Requested-By': 'ReactApp', 'X-Requested-With': 'XMLHttpRequest', RequestData: (tokPair && tokPair.h) || tokH() };
+    } else {
+      const p = new URLSearchParams(tpl.body);
+      p.set('Start', hms(job.m));
+      p.set('End', likeFmt(tpl.end, job.m + job.dur, job.date));
+      p.set('Date', dateStr);
+      if (job.court && p.has('CourtId')) p.set('CourtId', String(job.court.id));
+      if (job.court && job.court.typeId && p.has('CourtType')) p.set('CourtType', String(job.court.typeId));
+      body = p.toString();
+      headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+    }
+    const res = await origFetch(tpl.url, { method: 'POST', headers, credentials: 'include', body });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const j = await res.json();
     const L = j && (j.totalCost != null || j.TotalCost != null) ? j : (j && (j.data || j.Data)) || {};
@@ -686,7 +704,8 @@
   function tierOf(ranges, s, dur, v) {
     const r = ranges.get(s.sId + '|' + dur);
     if (v == null || !r || !(r[1] > r[0])) return '';
-    return v <= r[0] ? 'offpeak' : v >= r[1] ? 'prime' : 'regular';
+    const third = (r[1] - r[0]) / 3;
+    return v <= r[0] + third ? 'offpeak' : v >= r[1] - third ? 'prime' : 'regular';
   }
 
   // ---------- Prefs ----------
