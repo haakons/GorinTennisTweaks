@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gorin Tennis Tweaks (CourtReserve)
 // @namespace    https://app.courtreserve.com
-// @version      0.23
-// @description  Gorin Sports events list: always open-only, your locations (set once, toggle any time) × Adult Point Play/Clinic, and pick the exact dates you want (each date shows that day's spots).
+// @version      0.24
+// @description  Gorin Sports events list: open classes filtered by location, type, level, time and price; plus a Courts view of free court time at Bellevue and Redmond side by side, with prices.
 // @author       haakon
 // @homepageURL  https://github.com/haakons/GorinTennisTweaks
 // @downloadURL  https://raw.githubusercontent.com/haakons/GorinTennisTweaks/main/gorin-tennis-tweaks.user.js
@@ -62,6 +62,33 @@
     { id: 'fit', label: `${lo.toFixed(1)}–${hi.toFixed(1)}`, title: 'Just right: the event\'s range overlaps yours' },
     { id: 'high', label: `> ${hi.toFixed(1)}`, title: `High: the event's whole range is above ${hi.toFixed(1)}` },
   ];
+  // ---------- Courts view ----------
+  // The two court schedulers (Book a Court) shown side by side. sId is the site's scheduler id.
+  const SCHEDULERS = [
+    { id: 'bellevue', label: 'Bellevue', sId: 17100 },
+    { id: 'redmond', label: 'Redmond', sId: 17101 },
+  ];
+  const COURT_SKIP_RE = /\bkid/i; // courts whose name matches are left out (the kids' courts)
+  const COURT_DURS = [
+    { id: '60', label: '1 hr' },
+    { id: '90', label: '1.5 hr' },
+    { id: '120', label: '2 hr' },
+  ];
+  // Price tiers, relative to the prices the site quoted for that location and length: the lowest is off-peak, the highest
+  // prime, anything between regular.
+  const COURT_COSTS = [
+    { id: 'offpeak', label: '👍 Off-peak', title: 'the lowest price seen for this location and length' },
+    { id: 'regular', label: 'Regular', title: 'between the lowest and highest price' },
+    { id: 'prime', label: '💸 Prime', title: 'the highest price seen for this location and length' },
+  ];
+  const COURT_DAYS = 8; // today + the 7 days ahead the site lets members book
+  const BACKEND = 'https://backend.courtreserve.com'; // used if the page doesn't say (window.GLOBAL_CONST.BACKEND_URL)
+  const COURT_CACHE_MS = 60 * 1000;
+  const PRICE_TTL_MS = 14 * 864e5; // a quoted price is reused for this long (same location, weekday, start, length)
+  const PRICE_KEY = 'crtm:prices:v1';
+  const COSTTPL_KEY = 'crtm:costtpl:v1';
+  const COST_EP = /Api_CalculateReservationCost/i;
+
   const DAYS_AHEAD = 14;
   const CACHE_MS = 90 * 1000;
   const DEFAULT_PREFS = {
@@ -77,6 +104,11 @@
     twoColChosen: false,
     levels: ['fit'], // low / fit / high; empty = any level
     collapsed: false,
+    mode: 'classes', // 'classes' | 'courts'
+    courtLocs: SCHEDULERS.map((s) => s.id),
+    courtDur: 60, // minutes
+    courtCosts: ['offpeak', 'regular', 'prime'], // empty = any price
+    courtDates: [], // 'YYYY-MM-DD'; empty = today
   };
   const PREFS_KEY = 'crtm:prefs:v2';
   const EP = '/Online/EventsApi/ApiLoadEvents/';
@@ -109,8 +141,13 @@
     locs: [], // [{id,label,color,idx}] your configured locations
     avail: [], // [{id,label}] every location the site has categories for
     settingsOpen: false, // the Settings dialog (locations you care about, level range, layout)
+    court: { groups: [], status: '', busy: false, loaded: false, priceErr: '' },
+    costTpl: loadJson(COSTTPL_KEY, null), // the page's own price request (url, body), learned from its booking dialog
   };
   const cache = new Map(); // key -> {t, items, members}
+  // The site's session token for its scheduler API. The page sends it as a RequestData header (and keeps the current one in
+  // window.requestData); the scheduler also puts one in its bookings URL. Kept in memory only, never logged.
+  const tok = { first: '', last: '', q: '' };
   // updateLocs() runs at startup, once the site's categories are known, and whenever your locations change
   let seq = 0;
 
@@ -118,6 +155,7 @@
   const origFetch = window.fetch;
   window.fetch = function (input, init) {
     const url = typeof input === 'string' ? input : (input && input.url) || '';
+    try { watch(url, init, input); } catch (e) { /* never break the page's request */ }
     if (!url.includes(EP)) return origFetch.apply(this, arguments);
     let body = null;
     try {
@@ -135,6 +173,27 @@
       return res;
     });
   };
+
+  // Note the page's session token and, when its booking dialog asks for a price, how it asks.
+  function watch(url, init, input) {
+    const h = toPlain((init && init.headers) || (input && typeof input === 'object' && input.headers) || {});
+    const k = Object.keys(h).find((x) => x.toLowerCase() === 'requestdata');
+    if (k && h[k]) { if (!tok.first) tok.first = h[k]; tok.last = h[k]; }
+    if (/member-expanded/i.test(url)) {
+      const m = url.match(/[?&]RequestData=([^&]+)/);
+      if (m) tok.q = decodeURIComponent(m[1]);
+    }
+    const body = init && init.body;
+    if (COST_EP.test(url) && body && (typeof body === 'string' || body instanceof URLSearchParams)) learnCost(url, String(body));
+  }
+  function learnCost(url, body) {
+    const p = new URLSearchParams(body);
+    if (!p.has('Start') || !p.has('Date')) return;
+    state.costTpl = { url, body, end: p.get('End') || '' };
+    try { localStorage.setItem(COSTTPL_KEY, JSON.stringify(state.costTpl)); } catch (e) { /* ignore */ }
+    state.court.priceErr = '';
+    if (state.prefs.mode === 'courts') { render(); queuePrices(); }
+  }
 
   function toPlain(h) {
     const o = {};
@@ -320,7 +379,7 @@
   let timer = null;
   function refresh() {
     clearTimeout(timer);
-    timer = setTimeout(doRefresh, 120);
+    timer = setTimeout(() => (state.prefs.mode === 'courts' ? doCourts() : doRefresh()), 120);
   }
 
   async function doRefresh() {
@@ -362,6 +421,245 @@
     }
     state.busy = false;
     render();
+  }
+
+  // ---------- Courts: free court time per location, from the site's own scheduler API ----------
+  const tokH = () => (typeof window.requestData === 'string' && window.requestData) || tok.last || '';
+  const tokQ = () => tok.q || tok.first || tokH();
+  const courtCfg = new Map(); // sId -> {courts, allIds, costTypeId, interval, open, close}
+  const courtCache = new Map(); // 'sId|date' -> {t, items}
+  const prices = loadJson(PRICE_KEY, {}); // priceKey -> {t, v}
+  const priceErrs = new Set(); // keys that failed this session (not retried until reload)
+
+  function loadJson(k, dflt) {
+    try { const v = JSON.parse(localStorage.getItem(k) || 'null'); return v == null ? dflt : v; } catch (e) { return dflt; }
+  }
+  async function getJson(url) {
+    const res = await origFetch(url, {
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', ReactSubmit: 'true', RequestData: tokH(),
+        UiCulture: 'en-US', 'X-Requested-By': 'ReactApp', 'X-Requested-With': 'XMLHttpRequest' },
+      credentials: 'include',
+      cache: 'no-store',
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    let j;
+    try { j = await res.json(); } catch (e) { throw new Error('the site sent a page instead of data — are you signed in? Reload.'); }
+    if (j && (j.IsValid === false || j.isValid === false)) throw new Error(j.Message || j.message || 'the site rejected the request — reload the page');
+    return j;
+  }
+  // "Redmond Court #7 (Singles Court)" -> "#7 Singles"; "Bellevue Singles Court" -> "Singles"
+  const courtShort = (label) => String(label || '').replace(/^\s*(bellevue|redmond|tacoma)\s*/i, '').replace(/\bcourt\b/gi, '')
+    .replace(/[()]/g, '').replace(/\s+/g, ' ').trim() || label;
+  const minsOf = (v, d) => { const x = String(v || '').match(/T(\d\d):(\d\d)/); return x ? +x[1] * 60 + +x[2] : d; };
+
+  async function schedCfg(s) {
+    if (courtCfg.has(s.sId)) return courtCfg.get(s.sId);
+    const j = await getJson(`/Online/Reservations/Bookings/${ORG}?sId=${s.sId}`);
+    const d = norm(j.Data || j.data || {});
+    const m = norm(d.model || {});
+    const raw = (m.courts || []).map(norm);
+    const courts = raw
+      .filter((c) => c.canBeBookedOnMemberPortal !== false && !c.isDisabled && !c.isClosed && !COURT_SKIP_RE.test(c.label || ''))
+      .map((c) => ({ id: c.id, label: c.label, typeId: c.courtTypeId, short: courtShort(c.label) }));
+    if (!courts.length) throw new Error(`no bookable courts found for ${s.label}`);
+    const cfg = {
+      courts,
+      allIds: raw.map((c) => c.id),
+      costTypeId: m.costTypeId,
+      interval: m.minInterval || 30,
+      open: minsOf(m.startTime, 330),
+      close: minsOf(m.endTime, 1439),
+    };
+    courtCfg.set(s.sId, cfg);
+    return cfg;
+  }
+
+  async function bookings(s, cfg, date) {
+    const ck = `${s.sId}|${date}`;
+    const hit = courtCache.get(ck);
+    if (hit && Date.now() - hit.t < COURT_CACHE_MS) return hit.items;
+    const [y, mo, d] = date.split('-').map(Number);
+    const D = {
+      orgId: +ORG, selectedDate: date, kendoDate: { year: y, month: mo, day: d },
+      timeZone: 'America/Los_Angeles', browserTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, uiCulture: 'en-US',
+      costTypeId: cfg.costTypeId, customSchedulerId: s.sId, selectedCourtIds: cfg.allIds.join(','), selectedInstructorIds: '',
+      isAdmin: false, reservationMinInterval: cfg.interval, memberIds: '', memberFamilyId: null, embedCodeId: null,
+      hideReservationDetailsOnMemberPortalScheduler: true, openMatchesOnly: false, requestData: tokQ(), shortDto: true,
+    };
+    const base = String((window.GLOBAL_CONST && window.GLOBAL_CONST.BACKEND_URL) || BACKEND).replace(/\/+$/, '');
+    const j = await getJson(`${base}/api/scheduler/member-expanded?id=${ORG}&jsonData=${encodeURIComponent(JSON.stringify(D))}&RequestData=${encodeURIComponent(tokQ())}`);
+    const list = Array.isArray(j) ? j : j.Data || j.data || [];
+    const items = (Array.isArray(list) ? list : []).map(norm);
+    courtCache.set(ck, { t: Date.now(), items });
+    return items;
+  }
+
+  // Start times (every interval from opening) where at least one court is free for the whole length.
+  function freeSlots(cfg, items, date, dur) {
+    const busy = new Map(cfg.courts.map((c) => [c.label, []]));
+    const wholeOrg = [];
+    for (const it of items) {
+      if (it.isBookingWindow || it.isDynamicSlot || it.isCanceled) continue; // not bookings
+      const a = Date.parse(it.start), b = Date.parse(it.end);
+      if (isNaN(a) || isNaN(b)) continue;
+      if (it.isOrgClosed) { wholeOrg.push([a, b]); continue; }
+      let lab = it.courtLabel || '';
+      if (!busy.has(lab)) {
+        // "RTC Pickleball 9" is lined on tennis court #9: the same booking, normally also listed under the tennis court.
+        const m = lab.match(/pickleball\s+(\d+)/i);
+        const c = m && cfg.courts.find((x) => new RegExp('#' + m[1] + '\\b').test(x.label));
+        if (c) lab = c.label;
+      }
+      if (busy.has(lab)) busy.get(lab).push([a, b]);
+    }
+    const [y, mo, d] = date.split('-').map(Number);
+    const close = Math.ceil(cfg.close / cfg.interval) * cfg.interval; // 23:59 means midnight
+    const now = Date.now();
+    const out = [];
+    for (let m = cfg.open; m + dur <= close; m += cfg.interval) {
+      const s = new Date(y, mo - 1, d, 0, m), e = new Date(y, mo - 1, d, 0, m + dur);
+      if (s.getTime() < now) continue;
+      const hits = ([a, b]) => a < e.getTime() && b > s.getTime();
+      if (wholeOrg.some(hits)) continue;
+      const free = cfg.courts.filter((c) => !busy.get(c.label).some(hits));
+      if (free.length) out.push({ m, s, e, free });
+    }
+    return out;
+  }
+
+  function courtDates() {
+    const today = ymd(new Date());
+    const last = ymd(new Date(Date.now() + (COURT_DAYS - 1) * 864e5));
+    const ds = state.prefs.courtDates.filter((d) => d >= today && d <= last).sort();
+    return ds.length ? ds : [today];
+  }
+  const courtScheds = () => SCHEDULERS.filter((s) => !state.prefs.courtLocs.length || state.prefs.courtLocs.includes(s.id));
+
+  async function doCourts() {
+    const my = ++seq;
+    const p = state.prefs;
+    const C = state.court;
+    if (!tokH()) { C.status = 'Waiting for the site to sign this page in…'; C.loaded = false; render(); return; }
+    const sch = courtScheds();
+    const dates = courtDates();
+    C.busy = true;
+    C.status = '';
+    render();
+    try {
+      const cfgs = await Promise.all(sch.map(schedCfg));
+      const res = await Promise.all(dates.flatMap((d) => sch.map((s, i) => bookings(s, cfgs[i], d))));
+      if (my !== seq) return;
+      C.groups = dates.map((d, di) => ({
+        key: d,
+        label: dayLabel(parseDt(d + 'T12:00:00')),
+        cols: sch.map((s, si) => ({ s, slots: freeSlots(cfgs[si], res[di * sch.length + si], d, p.courtDur) })),
+      }));
+    } catch (err) {
+      if (my !== seq) return;
+      C.groups = [];
+      C.status = 'Could not load courts: ' + (err && err.message ? err.message : err);
+    }
+    C.busy = false;
+    C.loaded = true;
+    render();
+    queuePrices();
+  }
+
+  // ---------- Court prices: the site's own quote, asked the way its booking dialog asks ----------
+  const priceKey = (s, date, m, dur) => `${s.sId}|${parseDt(date + 'T12:00:00').getDay()}|${m}|${dur}`;
+  const hms = (m) => `${pad(Math.floor(m / 60) % 24)}:${pad(m % 60)}:00`;
+  const mdy = (date) => { const [y, mo, d] = date.split('-'); return `${mo}/${d}/${y}`; };
+  // The end time, written the way the page wrote it in the request it was learned from.
+  function likeFmt(sample, m, date) {
+    const H = Math.floor(m / 60) % 24, M = m % 60, s = String(sample || '');
+    if (/[ap]\.?m\b/i.test(s)) {
+      const t = `${H % 12 || 12}:${pad(M)}${/\d:\d\d:\d\d/.test(s) ? ':00' : ''} ${H >= 12 ? 'PM' : 'AM'}`;
+      return /\d\/\d{1,2}\/\d{4}/.test(s) ? `${mdy(date)} ${t}` : t;
+    }
+    if (/^\d{4}-\d\d-\d\dT/.test(s)) return `${date}T${hms(m)}`;
+    if (/^\d{1,2}:\d\d$/.test(s)) return `${pad(H)}:${pad(M)}`;
+    return hms(m);
+  }
+  const shownSlots = (slots) => slots.filter((sl) => {
+    const h = sl.s.getHours();
+    const t = h < AFTERNOON_FROM ? 'morning' : h < EVENING_FROM ? 'afternoon' : 'evening';
+    return !state.prefs.times.length || state.prefs.times.includes(t);
+  });
+  let pq = [], pActive = 0, pFails = 0;
+  const pPending = new Set();
+  function queuePrices() {
+    if (!state.costTpl || state.court.priceErr) return;
+    const dur = state.prefs.courtDur;
+    for (const g of state.court.groups) for (const c of g.cols) for (const sl of shownSlots(c.slots)) {
+      const k = priceKey(c.s, g.key, sl.m, dur);
+      const have = prices[k];
+      if ((have && Date.now() - have.t < PRICE_TTL_MS) || pPending.has(k) || priceErrs.has(k)) continue;
+      pPending.add(k);
+      pq.push({ k, date: g.key, m: sl.m, dur, court: sl.free[0] });
+    }
+    pump();
+  }
+  function pump() {
+    while (pActive < 3 && pq.length && !state.court.priceErr) {
+      const job = pq.shift();
+      pActive++;
+      fetchPrice(job)
+        .then((v) => { prices[job.k] = { t: Date.now(), v }; pFails = 0; savePrices(); })
+        .catch((err) => {
+          priceErrs.add(job.k);
+          if (++pFails >= 3) { // stop asking; the learned request probably no longer works
+            state.court.priceErr = (err && err.message) || String(err);
+            pq.forEach((x) => pPending.delete(x.k));
+            pq = [];
+          }
+        })
+        .finally(() => { pActive--; pPending.delete(job.k); renderSoon(); pump(); });
+    }
+  }
+  async function fetchPrice(job) {
+    const tpl = state.costTpl;
+    const p = new URLSearchParams(tpl.body);
+    p.set('Start', hms(job.m));
+    p.set('End', likeFmt(tpl.end, job.m + job.dur, job.date));
+    p.set('Date', mdy(job.date));
+    if (job.court && p.has('CourtId')) p.set('CourtId', String(job.court.id));
+    if (job.court && job.court.typeId && p.has('CourtType')) p.set('CourtType', String(job.court.typeId));
+    const res = await origFetch(tpl.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      credentials: 'include',
+      body: p.toString(),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const j = await res.json();
+    const L = j && (j.totalCost != null || j.TotalCost != null) ? j : (j && (j.data || j.Data)) || {};
+    const v = parseFloat(String(L.totalCost != null ? L.totalCost : L.TotalCost));
+    if (!isFinite(v)) throw new Error(L.message || L.Message || (j && (j.message || j.Message)) || 'no price in the site\'s reply');
+    return v;
+  }
+  function savePrices() {
+    const now = Date.now();
+    for (const k of Object.keys(prices)) if (now - prices[k].t > PRICE_TTL_MS) delete prices[k];
+    try { localStorage.setItem(PRICE_KEY, JSON.stringify(prices)); } catch (e) { /* ignore */ }
+  }
+  let rsTimer = null;
+  const renderSoon = () => { clearTimeout(rsTimer); rsTimer = setTimeout(render, 150); };
+  // Lowest/highest known price per location and length -> tier of one price.
+  function tierRanges() {
+    const r = new Map();
+    for (const [k, x] of Object.entries(prices)) {
+      if (x.v == null) continue;
+      const [sId, , , dur] = k.split('|');
+      const key = sId + '|' + dur;
+      const cur = r.get(key) || [Infinity, -Infinity];
+      r.set(key, [Math.min(cur[0], x.v), Math.max(cur[1], x.v)]);
+    }
+    return r;
+  }
+  function tierOf(ranges, s, dur, v) {
+    const r = ranges.get(s.sId + '|' + dur);
+    if (v == null || !r || !(r[1] > r[0])) return '';
+    return v <= r[0] ? 'offpeak' : v >= r[1] ? 'prime' : 'regular';
   }
 
   // ---------- Prefs ----------
@@ -517,7 +815,9 @@
         const k = t.getAttribute('data-k');
         const v = t.getAttribute('data-v');
         if (k === 'settings') { state.settingsOpen = !state.settingsOpen; render(); }
-        else if (k === 'full') { state.prefs.full = !state.prefs.full; savePrefs(); render(); } else if (k === 'flag') { state.prefs[v] = !state.prefs[v]; if (v === 'twoCol') state.prefs.twoColChosen = true; savePrefs(); render(); } else if (k === 'clear') { state.prefs.dates = []; savePrefs(); render(); refresh(); } else toggle(k, v);
+        else if (k === 'full') { state.prefs.full = !state.prefs.full; savePrefs(); render(); } else if (k === 'flag') { state.prefs[v] = !state.prefs[v]; if (v === 'twoCol') state.prefs.twoColChosen = true; savePrefs(); render(); } else if (k === 'clear') { state.prefs[v === 'courtDates' ? 'courtDates' : 'dates'] = []; savePrefs(); render(); refresh(); }
+        // One-of buttons: Classes | Courts, and the court length.
+        else if (k === 'mode' || k === 'courtDur') { state.prefs[k] = k === 'courtDur' ? Number(v) : v; savePrefs(); render(); refresh(); } else toggle(k, v);
       } else if (ev.target.closest('.h') && !state.prefs.full) {
         state.prefs.collapsed = !state.prefs.collapsed;
         savePrefs();
@@ -560,13 +860,14 @@
       <small>Layout</small><span class="c${pr.twoCol ? ' on' : ''}" data-k="flag" data-v="twoCol">Two columns</span>
       <div class="df"><span class="c on" data-k="settings" data-v="x">Done</span></div></div></div>`;
   }
-  function dateChips(selected) {
-    const cells = upcomingDates().map((x) => {
+  function dateChips(selected, key = 'dates', days = DAYS_AHEAD) {
+    const cells = upcomingDates().slice(0, days).map((x) => {
       const wd = x.d.toLocaleDateString('en-US', { weekday: 'short' });
       const we = x.d.getDay() === 0 || x.d.getDay() === 6;
-      return `<span class="dc${selected.includes(x.key) ? ' on' : ''}${we ? ' we' : ''}${x.today ? ' today' : ''}" data-k="dates" data-v="${x.key}" title="${x.today ? 'Today' : ''}"><i>${wd}</i><b>${x.d.getDate()}</b></span>`;
+      return `<span class="dc${selected.includes(x.key) ? ' on' : ''}${we ? ' we' : ''}${x.today ? ' today' : ''}" data-k="${key}" data-v="${x.key}" title="${x.today ? 'Today' : ''}"><i>${wd}</i><b>${x.d.getDate()}</b></span>`;
     }).join('');
-    return `<div class="dg">${cells}</div>` + (selected.length ? '<span class="c" data-k="clear">clear dates</span>' : '');
+    const cols = days === DAYS_AHEAD ? '' : ` style="grid-template-columns:repeat(${days},minmax(0,1fr));max-width:290px"`;
+    return `<div class="dg"${cols}>${cells}</div>` + (selected.length ? `<span class="c" data-k="clear" data-v="${key}">clear dates</span>` : '');
   }
 
   function dayLabel(d) {
@@ -612,27 +913,112 @@
       <div class="m">${deal}${pricey}${e.mine ? '<span class="mine">✓ you’re in</span> · ' : ''}${esc(meta)}${org ? ' · ' + esc(org) : ''}</div></a>`;
   }
 
+  // Courts view: controls, and per day the free start times for each location (two columns when both are on).
+  function courtsView() {
+    const pr = state.prefs;
+    const C = state.court;
+    const colorOf = (s, i) => (state.locs.find((l) => l.id === s.id) || {}).color || PALETTE[i % PALETTE.length];
+    const locOpts = SCHEDULERS.map((s, i) => ({ id: s.id, label: s.label, color: colorOf(s, i) }));
+    const ctl = `<small>Location</small>${seg('courtLocs', locOpts, pr.courtLocs)}
+      <small>Length</small>${seg('courtDur', COURT_DURS, [String(pr.courtDur)])}
+      <small>Time of day</small>${seg('times', TIMES, pr.times)}
+      <small>Cost</small>${seg('courtCosts', COURT_COSTS, pr.courtCosts)}
+      <small>Date (none = today)</small>${dateChips(pr.courtDates, 'courtDates', COURT_DAYS)}`;
+
+    const ranges = tierRanges();
+    const dur = pr.courtDur;
+    const priceOf = (s, g, sl) => prices[priceKey(s, g.key, sl.m, dur)];
+    const passTier = (t) => !pr.courtCosts.length || !t || pr.courtCosts.includes(t);
+    const row = (s, color, g, sl, pill) => {
+      const pz = priceOf(s, g, sl);
+      const v = pz ? pz.v : null;
+      const t = tierOf(ranges, s, dur, v);
+      const price = !state.costTpl ? ''
+        : v == null ? (priceErrs.has(priceKey(s, g.key, sl.m, dur)) || C.priceErr ? '<span class="tag lo">price ?</span>' : '<span class="tag lo">$…</span>')
+        : t === 'offpeak' ? `<span class="badge deal">👍 ${money(v)} off-peak</span>`
+        : t === 'prime' ? `<span class="badge cost">💸 ${money(v)} prime</span>`
+        : `<span class="tag lo">${money(v)}</span>`;
+      const k = sl.free.length;
+      const pl = pill ? `<span class="pill" style="background:${color}">${esc(s.label)}</span> ` : '';
+      return `<a class="r loc" style="--lc:${color}" href="/Online/Reservations/Bookings/${ORG}?sId=${s.sId}" title="Open ${esc(s.label)} Book a Court">
+        <div class="t">${pl}${esc(clock(sl.s) + '–' + clock(sl.e))} <span class="tag d60">${k} court${k > 1 ? 's' : ''}</span> ${price}</div>
+        <div class="m">${esc(sl.free.map((c) => c.short).join(', '))}</div></a>`;
+    };
+    // One location's (or, stacked, every location's) rows for a day, with the price filter and a "hidden by price" count.
+    let n = 0;
+    const block = (g, cols, pill) => {
+      const rows = [];
+      let hidden = 0;
+      cols.forEach((c) => shownSlots(c.slots).forEach((sl) => {
+        const pz = priceOf(c.s, g, sl);
+        if (!passTier(tierOf(ranges, c.s, dur, pz ? pz.v : null))) { hidden++; return; }
+        rows.push({ sl, c });
+      }));
+      n += rows.length;
+      rows.sort((a, b) => a.sl.m - b.sl.m || a.c.i - b.c.i);
+      let out = rows.length ? rows.map(({ sl, c }) => row(c.s, c.color, g, sl, pill)).join('')
+        : `<div class="e">No court free for ${COURT_DURS.find((x) => x.id === String(dur)).label}${hidden ? ' at that price' : ''}.</div>`;
+      if (hidden) out += `<div class="sub">+${hidden} hidden by price</div>`;
+      return out;
+    };
+
+    let res = '';
+    if (C.status) res += `<div class="e">${esc(C.status)}</div>`;
+    if (!state.costTpl) {
+      res += `<div class="e warn">Prices: open <a href="/Online/Reservations/Bookings/${ORG}?sId=${SCHEDULERS[0].sId}">Book a Court</a>, click any free time so the booking form shows its price (don't book), then come back. The panel then asks the site the same way for each start time.</div>`;
+    } else if (C.priceErr) {
+      res += `<div class="e warn">Prices stopped: ${esc(C.priceErr)}. Open a court's booking form once more (don't book) so the panel can relearn the request.</div>`;
+    }
+    const sch = courtScheds();
+    const cols0 = sch.map((s) => { const i = SCHEDULERS.indexOf(s); return { s, i, color: colorOf(s, i) }; });
+    const split = pr.twoCol && cols0.length > 1;
+    const grid = `grid-template-columns:repeat(${cols0.length},minmax(0,1fr))`;
+    const named = split || cols0.length === 1 ? cols0 : [];
+    if (named.length && C.groups.length) {
+      res += `<div class="colbar${split ? '' : ' one'}" style="${grid}">` + named.map((c) =>
+        `<div class="colh" style="border-color:${c.color};color:${c.color}">${esc(c.s.label)}</div>`).join('') + '</div>';
+    }
+    for (const g of C.groups) {
+      const cols = g.cols.filter((c) => cols0.some((x) => x.s === c.s)).map((c) => Object.assign({}, c, cols0.find((x) => x.s === c.s)));
+      res += `<div class="d">${esc(g.label)}</div>`;
+      if (split) res += `<div class="cols" style="${grid}">` + cols.map((c) => `<div class="col">${block(g, [c], false)}</div>`).join('') + '</div>';
+      else res += block(g, cols, cols.length > 1);
+    }
+    res += `<div class="f">Free = no booking on that court for the whole length · kids' courts left out · prices are the site's quote for the first free court, reused for the same weekday and time</div>`;
+    return { ctl, res, n };
+  }
+
   function render() {
     const p = ensurePanel();
     if (!p) return;
     const pr = state.prefs;
-    const n = state.groups.reduce((s, g) => s + g.items.filter((e) => clsOf(e) === 'fit' && passCost(e)).length, 0);
+    const courts = pr.mode === 'courts';
+    const cv = courts ? courtsView() : null;
+    const n = courts ? cv.n : state.groups.reduce((s, g) => s + g.items.filter((e) => clsOf(e) === 'fit' && passCost(e)).length, 0);
+    const busy = courts ? state.court.busy : state.busy;
     p.className = (pr.full ? 'full' : '') + (pr.twoCol && !pr.full ? ' two' : '');
     document.documentElement.style.overflow = pr.full ? 'hidden' : '';
-    const head = `<div class="h"><b>Tennis filter</b><span>${state.busy ? 'loading…' : n + ' at your level'}
+    const head = `<div class="h"><b>Tennis filter</b><span>${busy ? 'loading…' : n + (courts ? ' free start times' : ' at your level')}
       <span class="fb" data-k="settings" data-v="x" title="Level range, layout">⚙ Settings</span><span class="fb" data-k="full" data-v="x">${pr.full ? '✕ Back to site (Esc)' : '⛶ Full page'}</span>${pr.full ? '' : pr.collapsed ? ' ▾' : ' ▴'}</span></div>`;
     if (pr.collapsed && !pr.full) { p.innerHTML = head + settingsDialog(); return; }
 
-    let body = `<div class="ctl"><div class="g"><small>Location</small>${seg('locations', state.locs, pr.locations)}
+    const modeSeg = `<small>Show</small>${seg('mode', [{ id: 'classes', label: 'Classes' }, { id: 'courts', label: 'Courts' }], [pr.mode])}`;
+    // Older copies (before 0.19) don't register in __crtmCopies, but each adds its own panel, so count those too.
+    const nCopies = Math.max((window.__crtmCopies || []).length, document.querySelectorAll('#crtm').length);
+    const warn = nCopies > 1 ? `<div class="e warn">⚠ ${nCopies} copies of this script are running (this one is ${esc(VERSION)}). Disable all but the newest in Tampermonkey, then reload.</div>` : '';
+    if (courts) {
+      p.innerHTML = head + `<div class="bd"><div class="ctl"><div class="g">${modeSeg}${cv.ctl}</div></div><div class="res">${warn}${cv.res}</div></div>` + settingsDialog();
+      return;
+    }
+
+    let body = `<div class="ctl"><div class="g">${modeSeg}<small>Location</small>${seg('locations', state.locs, pr.locations)}
       <small>Type</small>${seg('types', TYPES.map((t) => ({ id: t.id, label: t.btn, title: t.label })), pr.types)}
       <small>Level <span class="gear" data-k="settings" data-v="x" title="Change your level range in Settings">⚙ change</span></small>${seg('levels', levelOpts(pr.levelLo, pr.levelHi), pr.levels)}
       <small>Time of day</small>${seg('times', TIMES, pr.times)}
       <small>Cost</small>${seg('costs', COSTS, pr.costs)}
       <small>Date (none = each event's next date)</small>${dateChips(pr.dates)}</div></div><div class="res">`;
 
-    // Older copies (before 0.19) don't register in __crtmCopies, but each adds its own panel, so count those too.
-    const nCopies = Math.max((window.__crtmCopies || []).length, document.querySelectorAll('#crtm').length);
-    if (nCopies > 1) body += `<div class="e warn">⚠ ${nCopies} copies of this script are running (this one is ${esc(VERSION)}). Disable all but the newest in Tampermonkey, then reload.</div>`;
+    body += warn;
     if (state.status) body += `<div class="e">${esc(state.status)}</div>`;
     const byTime = (a, b) => a.ts - b.ts || (a.loc ? a.loc.idx : 99) - (b.loc ? b.loc.idx : 99);
     // One day's rows (or one location's rows, in two-column mode): fit first, then the optional too-high / too-low sections.
@@ -692,6 +1078,8 @@
     const on = location.pathname.toLowerCase().startsWith('/online/events/list/');
     if (!on) { if (panel) { panel.remove(); panel = null; document.documentElement.style.overflow = ''; } return; }
     if (!panel || !document.body.contains(panel)) { render(); if (state.template && !state.groups.length && !state.busy) refresh(); }
+    // Courts need the page's session token, which it gets shortly after loading.
+    if (state.prefs.mode === 'courts' && !state.court.loaded && !state.court.busy && tokH()) refresh();
   }
   updateLocs();
   setInterval(sync, 500);
@@ -712,6 +1100,15 @@
       const seen = new Map();
       items.forEach((e) => { const n = String(e.eventName || '').trim(); if (!seen.has(n)) seen.set(n, { name: n, category: e.categoryName, shown: juniorOk(n) }); });
       console.table([...seen.values()].sort((a, b) => b.shown - a.shown || a.name.localeCompare(b.name)));
+    },
+    // Courts view: what it knows (no token values are shown) and the free start times it is showing.
+    courts: () => {
+      console.log({ pageToken: !!tokH(), bookingsToken: tok.q ? 'from scheduler' : tok.first ? 'from page' : tokH() ? 'page current' : 'none',
+        priceRequestLearned: !!state.costTpl, pricesKnown: Object.keys(prices).length, priceError: state.court.priceErr || '' });
+      console.table(state.court.groups.flatMap((g) => g.cols.flatMap((c) => c.slots.map((sl) => ({
+        day: g.label, location: c.s.label, start: clock(sl.s), end: clock(sl.e), free: sl.free.map((x) => x.short).join(', '),
+        price: (prices[priceKey(c.s, g.key, sl.m, state.prefs.courtDur)] || {}).v,
+      })))));
     },
   };
 })();

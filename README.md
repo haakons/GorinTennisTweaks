@@ -2,7 +2,7 @@
 
 Gorin tennis has a website, but it could be a lot more friendly and useful.
 
-This is a [Tampermonkey](https://www.tampermonkey.net/) userscript for the Gorin Sports events list on CourtReserve (`app.courtreserve.com/Online/Events/List/7306`) that makes finding a class quick.
+This is a [Tampermonkey](https://www.tampermonkey.net/) userscript for the Gorin Sports events list on CourtReserve (`app.courtreserve.com/Online/Events/List/7306`) that makes finding a class, or a free court, quick.
 
 ## Install
 
@@ -25,11 +25,26 @@ This is a [Tampermonkey](https://www.tampermonkey.net/) userscript for the Gorin
 
 Turning off every section of a button (Location, Type, Level, Time of day, Cost) means "any" for that button.
 
+## Courts view
+
+**Show: Classes | Courts** at the top of the panel switches to free court time.
+
+- **Bellevue and Redmond side by side**, one column each (Location button to turn either off). Each row is a start time with how many courts are free for the whole length and which ones (`#1, #2, Singles`). Kids' courts are left out (`COURT_SKIP_RE`). A row links to that location's Book a Court page.
+- **Length:** 1 hr | 1.5 hr | 2 hr. **Time of day:** the same Morning | Afternoon | Evening button as classes. **Date:** today and the 7 days ahead the site lets members book (none picked = today). Start times already past are skipped.
+- **Prices.** The site has no price list, so the panel asks the site for each start time's price the same way its booking form does. It learns how once: open Book a Court, click any free time so the booking form shows a price, and don't book. After that each row shows the price, marked 👍 off-peak (the lowest price seen for that location and length) or 💸 prime (the highest); prices between are regular. The **Cost** button (Off-peak | Regular | Prime) filters on that. A price is reused for 14 days for the same location, weekday, start and length. If the site stops answering (e.g. a new session), the panel stops after 3 failures and asks you to open a booking form again.
+- Tiers are relative: when prime time is fully booked, no prime price appears that day, so the highest *free* price is marked prime until a prime price has been seen once.
+
+`__crtm.courts()` in the browser console shows whether the page token and price request are known (never their values) and lists the free start times.
+
 Prices and thresholds, the level range's step list, the morning/afternoon/evening cut-offs and the default locations are constants at the top of the script.
 
 ## How it works / privacy
 
-The script wraps the page's own `fetch`, turns on "hide full and ineligible" for the page's `ApiLoadEvents` request, and reuses that request (same headers and session cookies) to ask the site for the dates you pick. Nothing is sent anywhere else, and no tokens or personal data are read, stored or logged. Your choices are kept in the browser's `localStorage` (`crtm:prefs:v2`).
+The script wraps the page's own `fetch`, turns on "hide full and ineligible" for the page's `ApiLoadEvents` request, and reuses that request (same headers and session cookies) to ask the site for the dates you pick.
+
+The Courts view calls the same endpoints the site's Book a Court page uses: the scheduler config (`/Online/Reservations/Bookings/7306?sId=…`), the bookings for a day (`backend.courtreserve.com/api/scheduler/member-expanded`), and the price quote (`Api_CalculateReservationCostMemberPortal`). They need the page's session token, which the script reads from the page (`window.requestData` and the `RequestData` header the page sends) and keeps in memory only. The price request it learns from the booking form (your member id and name, as the site sends them) and the quoted prices are kept in this site's `localStorage` (`crtm:costtpl:v1`, `crtm:prices:v1`); remove those keys to forget them.
+
+Nothing is sent anywhere but CourtReserve, and nothing is logged. Your choices are kept in the browser's `localStorage` (`crtm:prefs:v2`).
 
 It depends on the site's internal API and the event naming conventions, so a site change can break it. `__crtm.dump()` in the browser console shows what the panel is showing, which helps when something looks off.
 
